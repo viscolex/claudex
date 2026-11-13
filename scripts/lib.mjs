@@ -21,7 +21,7 @@ export const VERSION = (() => {
 })()
 
 /** The Codex releases this version of Claudex was checked against (scripts/smoke.mjs says when the found one is newer). */
-export const TESTED = { from: '0.164', to: '0.166' }
+export const TESTED = { from: '0.164', to: '0.169' }
 
 /** The helper's flags, as the mod passes them: -Name value. */
 export function flags(argv = process.argv.slice(2)) {
@@ -79,7 +79,7 @@ export function which(name) {
 /** The Codex app's own folder of resources (its CLI and its art), when it is installed. */
 export function codexApp() {
   if (windows) {
-    const at = powershell("(Get-AppxPackage -Name 'OpenAI.Codex*' -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation").trim()
+    const at = powershell("(Get-AppxPackage -Name 'OpenAI.Codex*' -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.InstallLocation 'app/resources/codex.exe') } | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation").trim()
     const resources = at ? join(at, 'app', 'resources') : ''
     return resources && existsSync(resources) ? resources : undefined
   }

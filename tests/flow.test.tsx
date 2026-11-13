@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { clampScore, councilState } from '../hooks/register'
+import { asideAnswer, clampScore, councilState } from '../hooks/register'
 import type { CodexConsult } from '../types'
 
 const ASK = 'mcp__claudex__ask'
@@ -34,6 +34,7 @@ const COMPARED = {
 }
 const STOP = 'mcp__claudex__stop'
 const TELL = 'mcp__claudex__tell'
+const PEEK = 'mcp__claudex__peek'
 const COUNCIL = 'mcp__claudex__council'
 const TASK_DONE = {
   summary: 'Added a reduced-motion path to the pinned scenes.',
@@ -107,6 +108,8 @@ function world(
     resets?: boolean
     /** Codex's score in each council round, in order (7 then 9 when not given). */
     councilScores?: number[]
+    /** Mid-run, Codex answers a side question from its inbox (or, "fail", cannot). */
+    aside?: true | 'fail'
   } = {},
 ) {
   const clock = mock.clock(on, { now: 1_760_000_000_000 })
@@ -221,6 +224,7 @@ function world(
   gate('inbox-answer')
   gate('inbox-stop')
   gate('inbox-permit')
+  gate('inbox-aside')
   on('process.spawn', async function* (_: unknown, e: { argv: readonly string[]; input?: string }) {
     spawns.push(e.argv)
     inputs.push(String(e.input ?? ''))
@@ -284,6 +288,15 @@ function world(
         yield line({ type: 'question', call_id: 'call_q1', question: 'Should the cache survive a reload?' })
         await gates['inbox-answer']?.wait
         yield line({ type: 'answered', call_id: 'call_q1', timeout: false })
+      }
+      if (opts.aside) {
+        await gates['inbox-aside']?.wait
+        const q = inbox.find(x => x.type === 'aside') as Record<string, any>
+        yield line(
+          opts.aside === 'fail'
+            ? { type: 'aside.failed', id: q.id, error: 'sample timed out' }
+            : { type: 'aside.answered', id: q.id, text: 'So far I have read the cache and the session end; the likeliest problem is the stale key.', tokens: { input: 50000, cached: 42000, output: 120 } },
+        )
       }
       const settled = await Promise.race([gates['inbox-steer']?.wait.then(() => 'steer'), gates['inbox-stop']?.wait.then(() => 'stop')])
       if (settled === 'stop') {
@@ -395,7 +408,7 @@ test('a review runs live, lands, is triaged and argued over', { timeoutMs: 30_00
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   // One job: the stage in small, with Watch and Stop over its dashboard.
   const strip = await band.find({ type: 'Svg' })
@@ -434,7 +447,7 @@ test('a review runs live, lands, is triaged and argued over', { timeoutMs: 30_00
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   expect(String((await landed.find({ type: 'Svg' }))?.props?.alt)).toContain('Codex finished: Cache change. Approve')
   // It lands as a little exchange: Codex conceded the point Claude argued, and Claude says so.
@@ -526,7 +539,7 @@ test('a build loop: Codex builds, Claude sends it back, Codex revises in the sam
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   const strip = await band.find({ type: 'Svg' })
   expect(String(strip?.props?.alt)).toContain("Claude's turn, review round 1")
@@ -605,7 +618,7 @@ test('working on it together: Claude leads, hands parts to Codex, and both revie
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   const strips = (await band.findAll({ type: 'Svg' })).map(x => String(x.props?.alt))
   expect(strips.filter(a => a.startsWith('Codex and Claude together: Make twenty 3D props')).length).toBe(1)
@@ -711,7 +724,7 @@ test('a joint review keeps Codex sealed until Claude is done, then compares and 
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   expect(String((await waiting.find({ type: 'Svg' }))?.props?.alt)).toContain("stay sealed until Claude's are in")
   await waiting.unmount()
@@ -817,7 +830,7 @@ test('the pane starts nothing until its confirm step, and the band is always the
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   expect(await band.find({ type: 'Text', text: /^Idle/ })).toBeDefined()
   expect(await band.find({ key: 'band-open' })).toBeDefined()
@@ -1024,7 +1037,7 @@ test('other chats: their runs show apart from this chat’s, findings group by c
     plugin: 'claudex',
     surface: 'desktop',
     component: 'AbovePrompt',
-    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   })
   expect(await band.find({ type: 'Text', text: /Idle here · working in another chat: Joint review · Game session page/ })).toBeDefined()
   // However long those words, they give way: Open Claudex sits in a part of the line that never shrinks.
@@ -1154,7 +1167,7 @@ test('the band: findings land with a way to fix them; a finished task is Claude\
   w.gates.task?.open()
   const BAND = {
     component: 'AbovePrompt' as const,
-    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
   }
   const asked = await $.tool.call({ tool: ASK, tool_use_id: 'tu-land', request: 'Review it.', title: 'Cache change', wait: true } as never)
   const review = String((asked as { result?: unknown }).result).match(/conversation (\w{4})/)?.[1] as string
@@ -1184,7 +1197,7 @@ test('the band: findings land with a way to fix them; a finished task is Claude\
 
 const BAND = {
   component: 'AbovePrompt' as const,
-  props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
 }
 
 test('another project: its task is applied, and its findings fixed, from its own chat only', { timeoutMs: 30_000 }, async ($, on) => {
@@ -1676,7 +1689,7 @@ test('mid-run: Codex’s browser asks to open a site; the person allows it for g
   expect(String(always?.props?.label)).toBe('Always allow localhost:3000')
   expect((await live.findAll({})).some((x: any) => /-permit-.*-deny$/.test(String(x.key ?? '')))).toBe(true)
   // The band offers the same answers while it waits.
-  const band = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} } } as never)
+  const band = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} } } as never)
   expect((await band.findAll({})).some((x: any) => /^band-permit-always-/.test(String(x.key ?? '')))).toBe(true)
   await band.unmount()
   await live.press({ key: String(always?.key) })
@@ -2247,7 +2260,7 @@ const COUNCIL_BAND = {
   plugin: 'claudex',
   surface: 'desktop' as const,
   component: 'AbovePrompt' as const,
-  props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
 }
 
 const said = (r: unknown) => String((r as { result?: unknown; deny?: unknown }).result ?? (r as { deny?: unknown }).deny)
@@ -2555,7 +2568,7 @@ test('a council on a page: every round screenshots it afresh for both seats, wit
   const pane = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...PANE })
   await pane.press({ key: `thread-open-${id}` })
   expect(await pane.find({ type: 'Text', text: /WHAT BOTH SEATS LOOKED AT/ })).toBeDefined()
-  expect(await pane.find({ type: 'Button', label: /menu-fixed\.png/ })).toBeDefined()
+  expect(await pane.find({ type: 'Button', text: /menu-fixed\.png/ })).toBeDefined()
   await pane.unmount()
 })
 
@@ -2576,4 +2589,86 @@ test('the pane convenes a council on a page: its address goes to Claude with the
   expect(w.told.at(-1)).toContain('action "start", url: "http://localhost:3000/pricing", target: 9, rounds: 5')
   expect(w.spawns.length).toBe(0)
   await pane.unmount()
+})
+
+test('mid-run: Claude asks Codex a side question; Codex answers from its work so far and carries on, and the cards show both', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { midRun: true, aside: true })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  expect(said(await $.tool.call({ tool: PEEK, question: 'Anything so far?' } as never))).toContain('Codex is not running anything in this chat')
+  await $.tool.call({ tool: ASK, tool_use_id: 'tu-aside', request: 'Review the cache change.', title: 'Cache change' } as never)
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Codex asks you')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const id = (w.told.find(t => t.includes('Codex asks you a question mid-run')) as string).match(/mid-run on (\w{4})/)?.[1] as string
+  await $.tool.call({ tool: TELL, text: 'Yes: keep it across reloads.', id } as never)
+
+  // The side question goes to Codex's inbox as an aside, never as a note: its run is not steered.
+  const answer = said(await $.tool.call({ tool: PEEK, tool_use_id: 'tu-peek', question: 'What have you found so far?' } as never))
+  expect(answer).toContain(`Codex on ${id}, from its work so far`)
+  expect(answer).toContain('the likeliest problem is the stale key')
+  const q = w.inbox.find(x => x.type === 'aside') as Record<string, unknown>
+  expect(String(q.text)).toContain('Claude, who leads this work, has a quick side question')
+  expect(String(q.text)).toContain('do not run tools or read anything new')
+  expect(String(q.text)).toContain('Question: What have you found so far?')
+  expect(w.inbox.some(x => x.type === 'steer')).toBe(false)
+
+  // The chat card shows the question with Codex's answer.
+  const asked = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', component: 'ToolUse', requestId: 'tu-peek', props: { tool_use_id: 'tu-peek', tool: PEEK, input: { question: 'What have you found so far?' }, isRunning: false, isErrored: false, isInterrupted: false } } as never)
+  expect(await asked.find({ type: 'Text', text: /side question while it works/ })).toBeDefined()
+  expect(await asked.find({ type: 'Text', text: /the likeliest problem is the stale key/ })).toBeDefined()
+  await asked.unmount()
+
+  // The run goes on and lands; the round's card keeps the side question and its answer.
+  await $.tool.call({ tool: TELL, text: 'Carry on.', id } as never)
+  w.gates.review?.open()
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Notes Codex got')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const done = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...card('tu-aside', ASK) })
+  expect(await done.find({ type: 'Text', text: /What have you found so far\?/ })).toBeDefined()
+  expect(await done.find({ type: 'Text', text: /answered from its work so far/ })).toBeDefined()
+  await done.unmount()
+
+  // Once it has finished, a side question is pointed at its result instead.
+  expect(said(await $.tool.call({ tool: PEEK, question: 'And now?', id } as never))).toContain(`Codex is not working on ${id} now`)
+})
+
+test('mid-run: a side question Codex cannot answer says so, and its run carries on', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { midRun: true, aside: 'fail' })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await $.tool.call({ tool: ASK, tool_use_id: 'tu-aside-2', request: 'Review the cache change.', title: 'Cache change' } as never)
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Codex asks you')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const id = (w.told.find(t => t.includes('Codex asks you a question mid-run')) as string).match(/mid-run on (\w{4})/)?.[1] as string
+  await $.tool.call({ tool: TELL, text: 'Yes.', id } as never)
+  expect(said(await $.tool.call({ tool: PEEK, question: 'x'.repeat(2600) } as never))).toContain('a side question takes up to 2,500')
+  const failed = said(await $.tool.call({ tool: PEEK, question: 'Where are you?' } as never))
+  expect(failed).toContain('Codex could not answer (sample timed out)')
+  expect(failed).toContain('it carries on')
+  w.gates['inbox-stop']?.open()
+})
+
+test('a council round takes no side questions: its score stays sealed', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.' } as never))
+  const id = started.match(/Council (\w{4}) sits/)?.[1] as string
+  await w.clock.settle()
+  expect(said(await $.tool.call({ tool: PEEK, question: 'What score are you leaning to?', id } as never))).toContain('is a council round')
+  expect(w.inbox.some(x => x.type === 'aside')).toBe(false)
+  w.gates.review?.open()
+})
+
+test('a side answer given in the round JSON reads as words', () => {
+  expect(asideAnswer('So far, the cache.')).toBe('So far, the cache.')
+  expect(asideAnswer('{"verdict":"in_progress","summary":"Read the bridge; checking shutdown.","findings":[],"answer":""}')).toBe('Read the bridge; checking shutdown.')
+  expect(asideAnswer('{"summary":"Two worries.","findings":[{"title":"Inbox dropped at shutdown"},{"line":902,"description":"Stop before the turn starts drops queued notes."}]}')).toBe(
+    'Two worries.\n\nFound so far:\n- Inbox dropped at shutdown\n- Stop before the turn starts drops queued notes. (line 902)',
+  )
+  expect(asideAnswer('{"answer":"Halfway.","summary":"x"}')).toBe('Halfway.')
+  expect(asideAnswer('{not json')).toBe('{not json')
 })

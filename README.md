@@ -7,8 +7,8 @@
 Reviews and second opinions, councils that score the work until it's ready, tasks in their own worktree, build loops, shared jobs and pictures:<br>
 Codex on your ChatGPT plan, brought into Claude Code, live in the chat.
 
-[![version](https://img.shields.io/badge/version-2.8.1-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
-[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.166-8B93F8?style=flat-square)](#requirements)
+[![version](https://img.shields.io/badge/version-2.9.0-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
+[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.169-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
 [![license](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
@@ -90,7 +90,8 @@ bigger jobs, Claude splits the work between them and tracks it on one board.
 
 ### 💬 A two-way line
 While Codex works, you or Claude can **steer it now** or **queue notes for its next round**.
-Codex can tell Claude what it finds, or ask a question and either wait or carry on.
+Codex can tell Claude what it finds, or ask a question and either wait or carry on. Claude can
+also **ask how it's going** without interrupting it: Codex answers from its work so far.
 
 </td>
 <td valign="top">
@@ -332,6 +333,11 @@ Have Codex do a visual review of http://localhost:3000/pricing compared with the
 Tell Codex the API moved to src/api/v2, and that it should use that.
 When it's done, queue up a note for Codex to also add tests.
 ```
+
+Claude also asks Codex side questions on its own while a review or task runs ("what have you
+found so far?", "have you looked at the cache yet?"). Codex answers from a copy of its work in a
+few seconds, its run carries on untouched, and the question and answer show on its card. Councils
+and joint reviews take none, so each side's look stays its own.
 </details>
 
 <details>
@@ -356,7 +362,7 @@ Stop Codex.
 | Needs | Details |
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
-| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 2.8 is checked with Codex 0.164 to 0.166 |
+| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 2.8 is checked with Codex 0.164 to 0.169 |
 | **Node.js** | 20 or newer |
 | **git** | Any recent version |
 

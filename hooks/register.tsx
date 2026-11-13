@@ -21,6 +21,7 @@ import type {
   CodexPreset as Preset,
   CodexResponse as Response,
   CodexAsk as Ask,
+  CodexAside as Aside,
   CodexFollowUp as FollowUp,
   CodexHeard as Heard,
   CodexPermit as Permit,
@@ -599,6 +600,8 @@ export type CodexEvents = {
   diff?: (files: { path: string; added: number; removed: number }[]) => Promise<void>
   /** A note reached Codex mid-run, or could not. */
   steer?: (id: string, ok: boolean, error?: string) => Promise<void>
+  /** A side question about the run was answered from Codex's work so far, or could not be. */
+  aside?: (id: string, r: { answer?: string; error?: string; tokens?: { input: number; cached: number; output: number } }) => Promise<void>
   /** Codex asks Claude something and waits; then the answer (or the wait running out) went back. */
   question?: (call: string, question: string, later?: boolean) => Promise<void>
   answered?: (call: string, outcome: 'answered' | 'timeout' | 'closed') => Promise<void>
@@ -792,6 +795,10 @@ export async function runCodex($: Engine, key: string, argv: string[], cwd: stri
         } else if (type === 'diff.updated' && Array.isArray(ev.files)) {
           await on.diff?.(ev.files.map((f: any) => ({ path: String(f.path ?? ''), added: Number(f.added) || 0, removed: Number(f.removed) || 0 })))
         } else if (type === 'steer.sent' || type === 'steer.failed') await on.steer?.(String(ev.id ?? ''), type === 'steer.sent', ev.error ? String(ev.error) : undefined)
+        else if (type === 'aside.answered' || type === 'aside.failed') {
+          const tokens = ev.tokens ? { input: Number(ev.tokens.input) || 0, cached: Number(ev.tokens.cached) || 0, output: Number(ev.tokens.output) || 0 } : undefined
+          await on.aside?.(String(ev.id ?? ''), type === 'aside.answered' && String(ev.text ?? '').trim() ? { answer: String(ev.text), tokens } : { error: String(ev.error ?? 'Codex did not answer'), tokens })
+        }
         else if (type === 'question' && ev.call_id) await on.question?.(String(ev.call_id), String(ev.question ?? ''), ev.later === true)
         else if (type === 'answered' && ev.call_id) await on.answered?.(String(ev.call_id), ev.closed ? 'closed' : ev.timeout ? 'timeout' : 'answered')
         else if (type === 'told' && ev.text) await on.told?.(String(ev.call_id ?? Date.now()), String(ev.text))
@@ -877,6 +884,8 @@ export function explainFailure(o: Pick<CodexOutcome, 'kind' | 'status'>, raw: st
       return `Codex's sign-in has expired. Open the Codex app, sign in again, then run it again.${said}`
     case 'contextWindowExceeded':
       return `This conversation no longer fits in Codex's context. Start a new conversation for the next step.${said}`
+    case 'inferenceHookDenied':
+      return `Your Codex workspace's policy turned this request down. Ask your workspace admin what it allows, or change the request and run it again.${said}`
     case 'httpConnectionFailed':
     case 'responseStreamConnectionFailed':
     case 'responseStreamDisconnected':
@@ -1165,6 +1174,7 @@ export const TASK = 'mcp__claudex__task'
 export const APPLY = 'mcp__claudex__apply'
 export const STOP = 'mcp__claudex__stop'
 export const TELL = 'mcp__claudex__tell'
+export const PEEK = 'mcp__claudex__peek'
 export const COUNCIL = 'mcp__claudex__council'
 
 const KEEP_THREADS = 40
@@ -2429,7 +2439,7 @@ function scheduleSync($: Engine) {
  * chat's copy (renamed, pinned or triaged there) may be newer, yet stale on these, so they come from
  * the owner's copy whoever wrote last.
  */
-const RUN_FIELDS = ['status', 'steps', 'files', 'note', 'plan_items', 'steers', 'asks', 'followups', 'heard', 'permits', 'clashes', 'liveDiff', 'tokens', 'startedAt', 'finishedAt', 'error', 'codexThread', 'stalled', 'checkIn', 'lastEventAt', 'handoff', 'draining'] as const
+const RUN_FIELDS = ['status', 'steps', 'files', 'note', 'plan_items', 'steers', 'asides', 'asks', 'followups', 'heard', 'permits', 'clashes', 'liveDiff', 'tokens', 'startedAt', 'finishedAt', 'error', 'codexThread', 'stalled', 'checkIn', 'lastEventAt', 'handoff', 'draining'] as const
 /**
  * What a run makes and hands back. While it runs or drains, and against a copy written before it ended, the
  * owner's stands; after that the newest copy wins, since triage, apply, discard and undo may happen
@@ -3313,6 +3323,10 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
         }
         await persist($)
       },
+      aside: async (q, r) => {
+        await setAside($, id, q, r.answer ? { state: 'answered', answer: cut(asideAnswer(r.answer), KEEP_TEXT), answeredAt: Date.now(), error: undefined, tokens: r.tokens } : { state: 'failed', error: r.error ?? 'Codex did not answer', tokens: r.tokens })
+        await persist($)
+      },
       question: async (call, question, later) => {
         const asked: Ask = { id: call, question: cut(question, KEEP_TEXT), at: Date.now(), state: 'waiting', ...(later ? { later: true } : {}) }
         await apply(c => ({ ...c, asks: [...(c.asks ?? []), asked] }))
@@ -3388,6 +3402,9 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
   // Notes Codex never got: it finished (or stopped) first.
   for (const s of (await find($, id))?.steers ?? []) {
     if (s.state === 'queued' || s.state === 'sending') await setSteer($, id, s.id, { state: 'failed', error: 'Codex finished before it read this' })
+  }
+  for (const q of (await find($, id))?.asides ?? []) {
+    if (q.state === 'asking') await setAside($, id, q.id, { state: 'failed', error: 'Codex finished before it answered: its result is in' })
   }
   // Questions and permission requests still open went with the run: said so, not dressed up as a timeout or a "no".
   inboxes.delete(id)
@@ -3690,6 +3707,118 @@ export async function tellCodex($: Engine, id: string, text: string, from: Steer
   const now = steerFates.get(note.id) ?? (await find($, id))?.steers?.find(s => s.id === note.id) ?? note
   if (now.state === 'failed') return { ok: false, message: now.error ?? 'Could not reach Codex.', note: now }
   return { ok: true, message: now.state === 'queued' ? 'Codex gets it as soon as it starts.' : 'On its way to Codex.', note: now }
+}
+
+// ---------------------------------------------------------------------------
+// Side questions while Codex works: Claude (or the person) asks about the run
+// so far, and Codex answers from a copy of its conversation as it stands (its
+// app server's thread/sample), reading nothing new. The run itself carries on
+// and never sees the question.
+
+/** The longest side question: Codex takes about 4,000 bytes, framing included. */
+const ASIDE_MAX = 2500
+/** How long a side question waits for its answer: Codex gives up on one after 30 s. */
+const ASIDE_WAIT_MS = 75_000
+
+/** What Codex reads: who asks, that it answers from what it has, and that its task stands. */
+function asideText(a: Pick<Aside, 'from' | 'question'>) {
+  const who = a.from === 'claude' ? 'Claude, who leads this work,' : 'The person you are working for'
+  return `${who} has a quick side question about your work so far. Answer it in a few plain sentences from what you have already seen and done (if you keep to the JSON your final reply uses, put the whole answer in its summary): do not run tools or read anything new. This does not change your task: you carry on with it as before.\n\nQuestion: ${a.question}`
+}
+
+/**
+ * Codex's answer as words: a copy of a round that must reply in a JSON schema sometimes answers in it
+ * anyway, and then its summary (and its findings so far, by title) is the answer.
+ */
+export function asideAnswer(text: string) {
+  const t = text.trim()
+  if (!t.startsWith('{')) return t
+  let v: unknown
+  try {
+    v = JSON.parse(t)
+  } catch {
+    return t
+  }
+  if (!v || typeof v !== 'object') return t
+  const o = v as { answer?: unknown; summary?: unknown; findings?: unknown }
+  const words = [o.answer, o.summary].find(x => typeof x === 'string' && x.trim()) as string | undefined
+  if (!words) return t
+  // Its findings so far, each by its title (or what it says, when it gave no title) and line.
+  const found = (Array.isArray(o.findings) ? o.findings : [])
+    .map(f => {
+      const x = (f && typeof f === 'object' ? f : {}) as { title?: unknown; description?: unknown; detail?: unknown; line?: unknown }
+      const what = [x.title, x.description, x.detail].find(y => typeof y === 'string' && y.trim()) as string | undefined
+      return what ? `- ${cut(what.trim(), 240)}${Number.isFinite(Number(x.line)) && x.line ? ` (line ${Number(x.line)})` : ''}` : ''
+    })
+    .filter(Boolean)
+  return found.length ? `${words.trim()}\n\nFound so far:\n${found.join('\n')}` : words.trim()
+}
+
+/** Calls waiting for an answer, and how each side question ended (kept apart from the rounds, as notes' are). */
+const asideWaiters = new Map<string, (a: Aside) => void>()
+const asideFates = new Map<string, Aside>()
+
+async function setAside($: Engine, id: string, aside: string, fields: Partial<Aside>) {
+  let changed: Aside | undefined
+  await patch($, id, c => {
+    if (!c.asides?.some(a => a.id === aside)) return c
+    return { ...c, asides: c.asides.map(a => (a.id === aside ? (changed = { ...a, ...fields }) : a)) }
+  })
+  if (changed && changed.state !== 'asking') {
+    asideFates.set(aside, changed)
+    asideWaiters.get(aside)?.(changed)
+  }
+}
+
+/** What became of a side question, or nothing when there is no answer after `ms`. */
+async function asideSettled($: Engine, aside: string, ms: number) {
+  const known = asideFates.get(aside)
+  if (known) return known
+  let settle: (a: Aside | undefined) => void = () => undefined
+  const settled = new Promise<Aside | undefined>(resolve => (settle = resolve))
+  const timer = $.clock.after(ms, () => settle(undefined))
+  asideWaiters.set(aside, a => settle(a))
+  const fate = await settled
+  timer.cancel()
+  asideWaiters.delete(aside)
+  return fate
+}
+
+/** Why a side question cannot go to this round, or nothing when it can. */
+function asideProblem(c: Consult) {
+  if (!WAITING.has(c.status)) return `Codex already finished ${c.thread}: its result has what it found.`
+  if (!ours(c)) return `Codex is working on ${c.thread} in another chat; ask from there.`
+  if (c.kind === 'council') return `${c.thread} is a council round: Codex's score stays sealed until your seat is in, so it takes no side questions while it scores.`
+  if (c.kind === 'joint' || c.kind === 'compare') return `${c.thread} is a joint review: Codex looks on its own until your findings are in, so it takes no side questions meanwhile.`
+  return undefined
+}
+
+/** Asks Codex a side question about a round it is running, and waits for the answer. */
+export async function askAside($: Engine, id: string, question: string, from: Aside['from'], toolUseId?: string): Promise<{ ok: boolean; message: string; aside?: Aside }> {
+  const c = await find($, id)
+  if (!c) return { ok: false, message: 'There is no such round.' }
+  const clean = question.trim()
+  if (!clean) return { ok: false, message: 'Write the question first.' }
+  if (clean.length > ASIDE_MAX) return { ok: false, message: `That is ${clean.length.toLocaleString('en')} characters; a side question takes up to ${ASIDE_MAX.toLocaleString('en')}. Ask something shorter.` }
+  const problem = asideProblem(c)
+  if (problem) return { ok: false, message: problem }
+  if (!bridges.has(id)) return { ok: false, message: `Codex has not started on ${c.thread} yet; ask once it is working.` }
+  const aside: Aside = { id: `Q${shortId().slice(0, 6).toUpperCase()}`, from, question: clean, at: Date.now(), state: 'asking', ...(toolUseId ? { toolUseId } : {}) }
+  await patch($, id, x => ({ ...x, asides: [...(x.asides ?? []), aside] }))
+  await persist($)
+  if (!(await toInbox($, id, { type: 'aside', id: aside.id, from, text: asideText(aside) }))) {
+    await setAside($, id, aside.id, { state: 'failed', error: 'Could not reach Codex' })
+    await persist($)
+    return { ok: false, message: 'Could not reach Codex.' }
+  }
+  const fate = await asideSettled($, aside.id, ASIDE_WAIT_MS)
+  if (!fate) {
+    await setAside($, id, aside.id, { state: 'failed', error: 'No answer in time' })
+    await persist($)
+    return { ok: false, message: `Codex did not answer in time; it carries on with ${c.thread} regardless.` }
+  }
+  if (fate.state === 'failed') return { ok: false, message: `Codex could not answer (${fate.error ?? 'no answer'}); it carries on with ${c.thread} regardless.`, aside: fate }
+  return { ok: true, message: fate.answer ?? '', aside: fate }
 }
 
 /**
@@ -4605,6 +4734,7 @@ export async function retryConsult($: Engine, id: string) {
     note: undefined,
     plan_items: undefined,
     steers: undefined,
+    asides: undefined,
     asks: undefined,
     heard: undefined,
     permits: undefined,
@@ -6182,6 +6312,24 @@ function MidRun(el: Elements, c: Consult) {
         ) : null,
       ]),
     })),
+    // Side questions about the run, and Codex's answers from its work so far.
+    ...(c.asides ?? []).map(q => ({
+      at: q.at,
+      node: Said(el, q.from === 'claude' ? CLAUDE : YOU, `aside-${q.id}`, [
+        Speaker(el, q.from === 'claude' ? 'claude' : 'user', 'codex', `${agoShort(q.at)} · side question${q.state === 'asking' ? ' · asking…' : ''}`),
+        <Text wrap="wrap">{q.question}</Text>,
+        q.answer ? (
+          <Box flexDirection="column" marginTop={1}>
+            {Speaker(el, 'codex', q.from === 'claude' ? 'claude' : 'user', `${q.answeredAt ? `${agoShort(q.answeredAt)} · ` : ''}answered from its work so far, and carried on`)}
+            <Text wrap="wrap">{q.answer}</Text>
+          </Box>
+        ) : q.state === 'failed' ? (
+          <Text color={BAD} dimColor wrap="wrap">
+            {q.error ?? 'No answer'}
+          </Text>
+        ) : null,
+      ]),
+    })),
     // (Not `h`: that name is the JSX factory.)
     ...(c.heard ?? []).map(m => ({
       at: m.at,
@@ -6764,6 +6912,8 @@ function liveBits(c: Consult, at: number): { plan?: PlanView; steer?: SteerView;
     ...(c.steers ?? []).filter(s => s.state !== 'failed').map(s => ({ id: s.id, from: s.from === 'claude' ? ('claude' as const) : ('you' as const), text: s.text, at: s.at })),
     ...(c.asks ?? []).filter(a => a.answer && a.answeredAt).map(a => ({ id: `${a.id}-answer`, from: a.by === 'user' ? ('you' as const) : ('claude' as const), text: a.answer as string, at: a.answeredAt as number })),
     ...(c.heard ?? []).map(m => ({ id: `heard-${m.id}`, from: 'codex' as const, text: m.text, at: m.at })),
+    ...(c.asides ?? []).map(q => ({ id: `aside-${q.id}`, from: q.from === 'claude' ? ('claude' as const) : ('you' as const), text: q.question, at: q.at })),
+    ...(c.asides ?? []).filter(q => q.answer && q.answeredAt).map(q => ({ id: `aside-${q.id}-answer`, from: 'codex' as const, text: q.answer as string, at: q.answeredAt as number })),
   ]
     .filter(x => at - x.at < STEER_SHOWN_MS)
     .sort((x, y) => y.at - x.at)[0]
@@ -8734,6 +8884,43 @@ export async function tellCard($: Engine, e: any, next: (e: any) => Promise<any>
       <Box paddingLeft={2}>
         <Text wrap="wrap">{text}</Text>
       </Box>
+    </Box>
+  )
+}
+
+/** Claude's side question to Codex mid-run, and Codex's answer, as a small exchange in the chat. */
+export async function peekCard($: Engine, e: any, next: (e: any) => Promise<any>) {
+  const el = $.ui.resolve(e) as unknown as Elements
+  const { Box, Text } = el
+  const input = (e.props.input ?? {}) as { id?: string; question?: string }
+  const question = String(input.question ?? '').trim()
+  if (!question) return next(e)
+  const list = await read($, consults)
+  const use = String(e.props.tool_use_id ?? '')
+  const c = use ? list.find(x => x.asides?.some(a => a.toolUseId === use)) : undefined
+  const q = c?.asides?.find(a => a.toolUseId === use)
+  const state = !q ? (e.props.isRunning ? 'asking…' : '') : q.state === 'asking' ? 'asking…' : q.state === 'answered' ? 'answered' : 'no answer'
+  return (
+    <Box flexDirection="column">
+      {Speaker(el, 'claude', 'codex', ['side question while it works', c?.thread, state].filter(Boolean).join(' · '))}
+      <Box paddingLeft={2}>
+        <Text wrap="wrap">{question}</Text>
+      </Box>
+      {q?.answer && (
+        <Box flexDirection="column" marginTop={1}>
+          {Speaker(el, 'codex', 'claude', 'from its work so far, and carried on')}
+          <Box paddingLeft={2}>
+            <Text wrap="wrap">{cut(q.answer, 1500)}</Text>
+          </Box>
+        </Box>
+      )}
+      {q?.state === 'failed' && q.error && (
+        <Box paddingLeft={2}>
+          <Text color={BAD} dimColor wrap="wrap">
+            {q.error}
+          </Text>
+        </Box>
+      )}
     </Box>
   )
 }
@@ -12922,7 +13109,7 @@ export const register: Register = (on, options) => {
         '- you build it and Codex reviews until it approves: build, then kind "review", scope "session", loop: true; recheck after your fixes until it approves.\n' +
         `- work on it together, split it between you: start a job with new_job, then hand Codex parts with ${TASK} and have it review yours, each with job.\n\n` +
         "In a conversation Codex can't change the user's files (its shell is read-only there), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
-        `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
+        `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}; to ask how it is going without steering it, ${PEEK}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
         `The user's picks: ${p.model}, ${p.effort} reasoning. A run takes minutes and uses the user's Codex quota; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
         'Continue a conversation with reply_to (Codex keeps its context): your disputes after triage, a follow-up, or recheck: true after you fixed findings. Treat its findings as a colleague\'s: verify before you act. ' +
         'A plan review: leave plan empty to send the latest plan file; afterwards weigh each point, revise, and present the revised plan with a short "Codex review" section. A joint review: do your own review while Codex does its own, send yours with reply_to and mine, then compare and debate to one solution.',
@@ -13003,7 +13190,7 @@ export const register: Register = (on, options) => {
       description:
         "Hand Codex a piece of work to do itself, in a git worktree of its own: a copy of the repository with the user's current changes, so nothing touches the user's files until its diff is applied. " +
         `Use it only when the user asks Codex to make, change, fix or try something, in whatever words; never on your own initiative. Which tool fits other requests (and how build loops and jobs go): see ${ASK}. Runs take a few minutes and use the user's Codex quota; the user watches live. ` +
-        `The call returns at once and a message brings Codex's summary and the path of its patch. While it works, Codex can ask or tell you things and you reach it with ${TELL}. Review the patch like a colleague's, then apply it, discard it, or send it back with notes with ${APPLY}.`,
+        `The call returns at once and a message brings Codex's summary and the path of its patch. While it works, Codex can ask or tell you things and you reach it with ${TELL}; ${PEEK} asks how it is going without steering it. Review the patch like a colleague's, then apply it, discard it, or send it back with notes with ${APPLY}.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -13193,7 +13380,8 @@ export const register: Register = (on, options) => {
         'Use it on your own whenever something its running work depends on changes: you renamed or moved code it uses, you took over or finished part of its work, you fixed something it is reviewing, the plan or the user\'s wishes changed, or its plan or diff is heading the wrong way. Short and concrete: the file, what changed, what to do. ' +
         'when: "now" (the default) steers the running turn; "next" queues it for Codex\'s next round instead, which starts by itself as soon as this one ends (at once, when nothing runs): use it for follow-up work that should not derail what Codex is doing. ' +
         'When Codex asked without waiting (a ticket), answer whenever you can: while it works the answer reaches it at its next step, and after it has finished your answer starts its next round. ' +
-        `In a joint review nothing goes to Codex until your own findings do (${ASK} with reply_to and mine). A finished round also goes on with ${ASK} reply_to, or ${APPLY} action "revise" for a task.`,
+        `In a joint review nothing goes to Codex until your own findings do (${ASK} with reply_to and mine). A finished round also goes on with ${ASK} reply_to, or ${APPLY} action "revise" for a task. ` +
+        `To ask about Codex's work without changing its course, use ${PEEK} instead.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -13203,6 +13391,23 @@ export const register: Register = (on, options) => {
           when: { type: 'string', enum: ['now', 'next'], description: 'now (default): into the running turn. next: queued for Codex\'s next round on this thread.' },
         },
         required: ['text'],
+      },
+    })
+
+    await offer({
+      name: 'peek',
+      description:
+        'Ask Codex a quick side question about a round it is running right now (a review, a task, a build-loop round or a part of a job), without interrupting it: what it has looked at, what it has found so far, how far it has got, whether it has covered something, what it plans next. ' +
+        'Codex answers from a copy of its work so far, in a few sentences, usually within 10 to 30 seconds; it reads nothing new, and its run carries on untouched and never sees the question. ' +
+        `Use it on your own when you need something from Codex's work before it finishes: to decide your next step, to avoid doing what it is already doing, or to check it is on track (if it is not, correct it with ${TELL}). Its result still comes as usual, and that is what counts. ` +
+        "Not for a council round or a joint review: their looks stay independent until yours are in. Each question has Codex read its conversation so far again, mostly from its cache: a little of the user's Codex quota.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'The side question, short and specific.' },
+          id: { type: 'string', description: 'The conversation or task id, like K7Q2. Default: the one Codex is running in this chat.' },
+        },
+        required: ['question'],
       },
     })
 
@@ -13840,6 +14045,28 @@ export const register: Register = (on, options) => {
     return { result: `The note is in Codex's inbox on ${target.thread}; it gets it at its next step.` }
   })
 
+  on('tool.call', { tool: PEEK }, async ($, e) => {
+    const a = e as unknown as { question?: string; id?: string; tool_use_id?: string }
+    const question = String(a.question ?? '').trim()
+    if (!question) return { deny: 'Write the question.' }
+    const want = String(a.id ?? '').trim().toUpperCase().replace(/-\d+$/, '')
+    const list = await all($)
+    // Newest first: this chat's running rounds (a thread has one at a time).
+    const live = list.filter(c => WAITING.has(c.status) && ours(c) && (!want || c.thread === want))
+    if (!live.length) {
+      const last = want ? threadOf(list, want).slice(-1)[0] : undefined
+      if (want && !last) return { result: `There is no conversation or task ${want}.` }
+      if (last && WAITING.has(last.status)) return { result: `Codex is working on ${want} in another chat; ask from there.` }
+      if (!last) return { result: 'Codex is not running anything in this chat.' }
+      return { result: `Codex is not working on ${want} now: its result has what it found. To ask about it: ${last.kind === 'task' ? `${APPLY} (task "${want}", action "revise", notes)` : `${ASK} (reply_to "${want}")`}.` }
+    }
+    if (!want && live.length > 1) return { result: `Codex is running ${live.map(c => `${c.thread} (${cut(c.title, 40)})`).join(', ')}: say which with id.` }
+    const target = live[0] as Consult
+    const asked = await askAside($, target.id, question, 'claude', a.tool_use_id)
+    if (!asked.ok) return { result: asked.message }
+    return { result: `Codex on ${target.thread}, from its work so far (its run carries on, and its result comes as usual):\n\n${asked.message}` }
+  })
+
   on('tool.call', { tool: IMAGE }, async ($, e) => {
     const args = e as unknown as {
       prompt?: string
@@ -13907,6 +14134,8 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'ToolResult', props: { tool: COUNCIL } }, async ($, e) => hidden($, e))
   on('ui.render', { component: 'ToolUse', props: { tool: TELL } }, ($, e, next) => tellCard($, e, next))
   on('ui.render', { component: 'ToolResult', props: { tool: TELL } }, async ($, e) => hidden($, e))
+  on('ui.render', { component: 'ToolUse', props: { tool: PEEK } }, ($, e, next) => peekCard($, e, next))
+  on('ui.render', { component: 'ToolResult', props: { tool: PEEK } }, async ($, e) => hidden($, e))
   on('ui.render', { component: 'ToolUse', props: { tool: IMAGE } }, ($, e, next) => imageCard($, e, next))
   on('ui.render', { component: 'ToolResult', props: { tool: IMAGE } }, async ($, e) => hidden($, e))
   on('ui.render', { component: 'ToolUse', props: { tool: OLD_IMAGE } }, ($, e, next) => imageCard($, e, next))

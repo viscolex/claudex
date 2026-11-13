@@ -8,6 +8,8 @@
 //   reasoning.live            the heading of what Codex is thinking about, as it starts on it
 //   diff.updated              a task's diff as it grows: each file with lines added and removed
 //   steer.sent / steer.failed a note handed to Codex while it works, or why it could not be
+//   aside.answered / aside.failed  a side question about the running turn, answered from a copy of the
+//                             thread as it stands (the turn carries on and never sees it), or why not
 //   question / answered       Codex asking Claude something mid-run (its ask_claude tool), and the answer going back
 //   told                      Codex telling Claude something mid-run without waiting (its tell_claude tool)
 //   ask.unavailable           this Codex would not take the ask_claude tool; the run goes on without it
@@ -41,7 +43,7 @@
 //
 // The mod cannot write to a running process, so notes, answers and stops come
 // in as files: each *.json put in the run's inbox folder ({ "type": "steer",
-// "text", "from", "id" }, { "type": "answer", "call", "text" },
+// "text", "from", "id" }, { "type": "aside", "text", "from", "id" }, { "type": "answer", "call", "text" },
 // { "type": "permit", "call", "allow", "choice", "persist" } or
 // { "type": "stop" }) is read, acted on and deleted.
 //
@@ -498,6 +500,9 @@ let stopping = false
 let finished = false
 /** Notes that came before the turn had started: handed over once it has. */
 const early = []
+/** Side questions that came before the turn had started, and those Codex is answering now. */
+const earlyAsides = []
+const asking = new Set()
 /** Token counts for the whole thread; the turn's own are the difference from before it began. */
 let before
 let total
@@ -829,6 +834,7 @@ async function turnCompleted(turn) {
     out({ type: 'turn.failed', error: { message: String(turn.error?.message ?? 'Codex could not finish the turn.'), ...why }, usage })
   }
   for (const note of early.splice(0)) out({ type: 'steer.failed', id: note.id, text: note.text, from: note.from, error: 'Codex had already finished' })
+  for (const note of earlyAsides.splice(0)) out({ type: 'aside.failed', id: String(note.id ?? ''), error: 'Codex had already finished' })
   for (const key of [...streamTimers.keys()]) flushStream(key)
   // A failed turn is no success: the exit code says so too, for whoever reads only that.
   finish(turn.status === 'completed' || turn.status === 'interrupted' ? 0 : 3)
@@ -847,6 +853,35 @@ function steer(note) {
 
 function handOverEarly() {
   for (const note of early.splice(0)) steer(note)
+  for (const note of earlyAsides.splice(0)) aside(note)
+}
+
+/** Codex takes a side question of at most 4,000 bytes; a little room is left. */
+const ASIDE_BYTES = 3900
+
+/**
+ * A side question about the running turn: Codex answers it from a copy of the thread as it stands
+ * (thread/sample), reading nothing new, while the turn itself carries on and never sees the question.
+ * Codex gives up on one after 30 s.
+ */
+function aside(note) {
+  const id = String(note.id ?? '')
+  if (turnDone || stopping) return out({ type: 'aside.failed', id, error: 'Codex had already finished' })
+  if (!turnId) return void earlyAsides.push(note)
+  let prompt = String(note.text ?? '')
+  while (Buffer.byteLength(prompt, 'utf8') > ASIDE_BYTES) prompt = prompt.slice(0, -100)
+  asking.add(id)
+  request('thread/sample', { threadId, expectedTurnId: turnId, prompt, allowInProgressTurn: true, effort: 'low' }, 60_000)
+    .then(r => {
+      if (!asking.delete(id)) return
+      const text = typeof r?.text === 'string' ? r.text.trim() : ''
+      const tokens = { input: Number(r?.inputTokens) || 0, cached: Number(r?.cachedInputTokens) || 0, output: Number(r?.outputTokens) || 0 }
+      if (text) out({ type: 'aside.answered', id, text, tokens })
+      else out({ type: 'aside.failed', id, error: 'Codex reached for a tool instead of answering from what it has seen so far', tokens })
+    })
+    .catch(err => {
+      if (asking.delete(id)) out({ type: 'aside.failed', id, error: err instanceof Error ? err.message : String(err) })
+    })
 }
 
 async function stop() {
@@ -909,6 +944,7 @@ function readInbox() {
         steer({ id: String(note.id ?? call), from: note.from, text: question ? `An answer to your earlier question “${question}”:\n\n${note.text}` : String(note.text) })
       }
     } else if (note.type === 'steer' && String(note.text ?? '').trim()) steer(note)
+    else if (note.type === 'aside' && String(note.text ?? '').trim()) aside(note)
     else if (note.type === 'permit') {
       // Once the run is stopping, an answer can only say no.
       permitAnswer(String(note.call ?? ''), note.allow === true && !stopping && !finished, Number.isInteger(note.choice) ? note.choice : undefined, false, note.persist === 'session' || note.persist === 'always' ? note.persist : undefined)
@@ -928,6 +964,10 @@ function leave(code) {
 function finish(code) {
   if (finished) return
   finished = true
+  // A side question still being answered, or still waiting for the turn to start, goes with the run.
+  for (const id of asking) out({ type: 'aside.failed', id, error: 'Codex finished before it answered: its result is in' })
+  for (const note of earlyAsides.splice(0)) out({ type: 'aside.failed', id: String(note.id ?? ''), error: 'Codex stopped before it started' })
+  asking.clear()
   clearInterval(poll)
   for (const call of [...permits.keys()]) permitAnswer(call, false)
   try {

@@ -155,8 +155,9 @@ async function main() {
   const shapes = [
     ['thread/resume (without its turns)', 'thread/resume', { threadId: nothing, excludeTurns: true }],
     ['thread/fork (attached to its source)', 'thread/fork', { threadId: nothing, attachToSource: true, excludeTurns: true }],
-    // Optional: a Codex without it (0.166 alphas) cannot read a dropped answer back, and the run goes on.
-    ['thread/items/list', 'thread/items/list', { threadId: nothing, limit: 1 }, 'not in this Codex yet: a dropped answer cannot be read back'],
+    // Optional: a Codex without it (0.166 alphas) cannot read a dropped answer back, and the run goes on. Codex
+    // answers "not supported yet" for any thread with no saved turns, so --turn checks it on a real one.
+    ['thread/items/list', 'thread/items/list', { threadId: nothing, limit: 1 }, args.includes('--turn') ? 'checked on the turn below' : 'needs a saved turn: run with --turn to check it'],
     ['account/usage/read for a thread', 'account/usage/read', { threadId: nothing }],
   ]
   for (const [name, method, params, optional] of shapes) {
@@ -202,8 +203,25 @@ async function main() {
     try {
       parsed = JSON.parse(answer?.item?.text ?? 'null')
     } catch {}
-    if (ran.status === 0 && events.some(e => e.type === 'turn.completed') && parsed?.verdict === 'answer') pass('a turn through the bridge', `exit 0 · ${events.find(e => e.type === 'codex.version')?.version ?? ''}`)
+    const turned = ran.status === 0 && events.some(e => e.type === 'turn.completed') && parsed?.verdict === 'answer'
+    if (turned) pass('a turn through the bridge', `exit 0 · ${events.find(e => e.type === 'codex.version')?.version ?? ''}`)
     else fail('a turn through the bridge', events.find(e => e.type === 'turn.failed')?.error?.message ?? `exit ${ran.status}: ${(ran.stderr ?? '').trim().slice(-300)}`)
+
+    // Reading that turn back, the way the bridge does when an answer never came through.
+    const thread = events.find(e => e.type === 'thread.started')?.thread_id
+    if (turned && thread) {
+      const again = appServer(scratch)
+      await again.request('initialize', { clientInfo: { name: 'claudex_smoke', title: 'Claudex (smoke test)', version: VERSION }, capabilities: { experimentalApi: true } })
+      again.notify('initialized')
+      await again.request('thread/resume', { threadId: thread, excludeTurns: true }, 60_000)
+      const page = await again.request('thread/items/list', { threadId: thread, limit: 20 })
+      const types = (page.result?.data ?? []).map(x => x.item?.type)
+      if (types.includes('agentMessage')) pass('thread/items/list on a saved turn', 'a dropped answer can be read back')
+      else if (page.error && !takes(page)) pass('thread/items/list on a saved turn', 'not in this Codex yet: a dropped answer cannot be read back')
+      else fail('thread/items/list on a saved turn', page.error?.message ?? `no answer among ${types.join(', ') || 'no items'}`)
+      await again.request('thread/archive', { threadId: thread })
+      again.close()
+    }
   }
   try {
     rmSync(scratch, { recursive: true, force: true })

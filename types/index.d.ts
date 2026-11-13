@@ -103,6 +103,26 @@ export type CodexSteer = {
 }
 
 /**
+ * A side question about a round Codex is running (Claude's, or the person's), answered from a copy of
+ * Codex's work so far (its app server's thread/sample) while the run carries on; the run never sees it.
+ * `asking`: on its way or being answered. `failed`: Codex finished first, or could not answer.
+ */
+export type CodexAside = {
+  id: string
+  from: 'user' | 'claude'
+  question: string
+  at: number
+  state: 'asking' | 'answered' | 'failed'
+  answer?: string
+  answeredAt?: number
+  error?: string
+  /** What answering took: Codex reads its conversation so far again, mostly from its cache. */
+  tokens?: { input: number; cached: number; output: number }
+  /** The tool call that asked it: its card in the chat shows the answer. */
+  toolUseId?: string
+}
+
+/**
  * A question Codex put to Claude mid-run (its ask_claude tool), waiting for
  * the answer: Claude's, or the person's from a card or the pane. Codex waits
  * a while, then carries on with its own judgement (`timeout`). `closed`: the
@@ -247,6 +267,8 @@ export type CodexConsult = {
   plan_items?: { text: string; done: boolean; now?: boolean }[]
   /** Notes handed to Codex while it worked, from the person or Claude. */
   steers?: CodexSteer[]
+  /** Side questions about the run while it worked, and Codex's answers. */
+  asides?: CodexAside[]
   /** Questions Codex asked Claude while it worked. */
   asks?: CodexAsk[]
   /** For the next round: queued while this one runs, started when it ends. */

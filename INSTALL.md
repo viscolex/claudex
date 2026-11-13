@@ -7,7 +7,7 @@ Claude and Codex, working together from Claude Code. Claudex brings Codex
 - councils: Claude and Codex each score the work out of 10, to one decimal, sealed until both are in, round after round until both reach your bar (Claude fixes what is in scope between rounds); on a page, both judge fresh desktop and phone screenshots every round, plus any Claude takes itself
 - tasks Codex builds in its own copy of the repo, which Claude checks and applies (whole or file by file), with one-click undo
 - build loops where they review each other's work, and bigger jobs Claude splits between them, on one board
-- a two-way line while Codex works: you or Claude send it notes; Codex tells Claude what it finds, and asks when it needs an answer, either waiting for it or carrying on while Claude thinks
+- a two-way line while Codex works: you or Claude send it notes; Codex tells Claude what it finds, and asks when it needs an answer, either waiting for it or carrying on while Claude thinks; Claude can ask Codex how it is going without interrupting it (Codex 0.169 or later)
 - notes for Codex's next round, queued while it works, that start the next round by themselves when it finishes
 - Codex can use its own browser (the Codex app's Browser use): when it wants a site, you get Allow once / Always allow / Deny
 - open findings fixed in one go (the task starts from its review's own Codex conversation), another try at a task beside the first, and pictures
@@ -19,7 +19,7 @@ by step), and the Claudex pane (`/claudex`). It works on macOS and Windows.
 ## What you need
 
 - **Claude Code**, the desktop app or the terminal.
-- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 2.8 is checked with Codex 0.164 to 0.166.
+- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 2.8 is checked with Codex 0.164 to 0.169.
 - **Node.js 20 or newer** (`brew install node` on a Mac).
 - **git.**
 
