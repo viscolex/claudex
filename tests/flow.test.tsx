@@ -281,7 +281,9 @@ function world(
         ? JSON.stringify({ score: 8.5, summary: 'Solid; one gap left.', gap: 'Cover the reset.', findings: [], parked: [], responses: [] })
         : argv.includes('task.schema.json')
           ? JSON.stringify(TASK_DONE)
-          : JSON.stringify(GEMINI_REVIEW)
+          : argv.includes('compare.schema.json')
+            ? JSON.stringify(COMPARED)
+            : JSON.stringify(GEMINI_REVIEW)
       yield line({ type: 'item.completed', item: { id: 'answer', type: 'agent_message', text, phase: 'final_answer' } })
       yield line({ type: 'turn.completed', usage: { input_tokens: 30000, cached_input_tokens: 14000, output_tokens: 400, reasoning_output_tokens: 0 } })
       return { value: { code: 0, signal: null } }
@@ -2769,8 +2771,8 @@ test('both partners side by side: one conversation each, each told of the other,
   const answers = w.told.filter(t => t.includes('answered conversation'))
   expect(answers.some(t => t.includes('Codex (gpt-6.1-sol'))).toBe(true)
   expect(answers.some(t => t.includes('Gemini (gemini-4-hydrogen'))).toBe(true)
-  // A joint review takes one partner.
-  expect(said(await $.tool.call({ tool: ASK, request: 'Look at it together.', kind: 'joint', partner: 'both' } as never))).toContain('A joint review takes one partner')
+  // A build loop takes one partner.
+  expect(said(await $.tool.call({ tool: ASK, request: 'Loop it.', partner: 'both', loop: true } as never))).toContain('A build loop or a job takes one partner')
 })
 
 test('Gemini needs Antigravity open: a closed app is said plainly, and nothing starts', { timeoutMs: 30_000 }, async ($, on) => {
@@ -2823,5 +2825,73 @@ test('a council sits Claude with Gemini: its rounds run through Antigravity and 
   const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: id, score: 8.8, summary: 'Close.' } as never))
   expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
   expect(reveal).toContain("Gemini's findings:")
-  expect(said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Again.', partner: 'both' } as never))).toContain('one partner for now')
+})
+
+test('both build a task side by side, each in its own worktree, and each version tells Claude to compare before applying', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const asked = said(await $.tool.call({ tool: TASK, tool_use_id: 'tu-bake', request: 'Add retry to the fetch helper.', partner: 'both' } as never))
+  expect(asked).toContain('Both are building it, side by side')
+  expect(asked).toMatch(/Codex \(GPT-6\.1-Sol, high\) as task \w{4}, and Gemini \(Gemini 4 Hydrogen, high\) as task \w{4}/)
+  w.gates.task?.open()
+  const finished = () => w.told.join('\n\n').split('finished task').length - 1
+  for (let i = 0; i < 10 && finished() < 2; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs') && a.join(' ').includes('task.schema.json'))).toBe(true)
+  expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs') && a.join(' ').includes('-Sandbox workspace-write'))).toBe(true)
+  expect(finished()).toBe(2)
+  const versions = w.told.join('\n\n')
+  expect(versions).toContain('Gemini (gemini-4-hydrogen, high reasoning) finished task')
+  // The one that lands last knows the other is in: compare, keep the better.
+  expect(versions).toContain('Both built it, side by side')
+  expect(versions).toContain('Compare the two patches')
+  // A side-by-side task is a task of its own.
+  expect(said(await $.tool.call({ tool: TASK, request: 'Loop it.', partner: 'both', loop: true } as never))).toContain('is a task of its own')
+})
+
+test('a joint review with both: three looks, Claude hands its findings in once, and both partners compare notes with them', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const started = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-j3', request: 'Review the cache change.', kind: 'joint', partner: 'both' } as never))
+  expect(started).toContain('Joint review, three ways')
+  const [codexId, geminiId] = [...started.matchAll(/in (\w{4})/g)].map(m => m[1]) as string[]
+  w.gates.review?.open()
+  for (let i = 0; i < 6; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const handed = said(
+    await $.tool.call({ tool: ASK, reply_to: codexId, mine: [{ severity: 'medium', title: 'Session end leaks a listener', file: 'src/cache.ts', line: 41, detail: 'Each session adds one.' }], my_take: 'Remove it on end.' } as never),
+  )
+  expect(handed).toContain(`The same findings went to Gemini's review of it, ${geminiId}`)
+  for (let i = 0; i < 8 && w.spawns.filter(a => a.join(' ').includes('compare.schema.json')).length < 2; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  // Each partner compares notes with Claude's findings, in its own conversation.
+  expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs') && a.join(' ').includes('compare.schema.json'))).toBe(true)
+  expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs') && a.join(' ').includes('compare.schema.json'))).toBe(true)
+})
+
+test('a council of three: two councils side by side, Claude scores once into both, and each reveal says where the other stands', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  w.gates.review?.open()
+  const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'both', target: 9 } as never))
+  expect(started).toContain('A council of three sits: you, Codex (GPT-6.1-Sol, high) and Gemini (Gemini 4 Hydrogen, high)')
+  const codexId = started.match(/Codex's (\w{4})/)?.[1] as string
+  const geminiId = started.match(/Gemini's (\w{4})/)?.[1] as string
+  for (let i = 0; i < 6; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: codexId, score: 8.8, summary: 'Close.' } as never))
+  expect(reveal).toContain(`Your seat went into Gemini's council beside it, ${geminiId}, too`)
+  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toContain('This is one of two councils side by side')
+  // Ending one ends both.
+  await $.tool.call({ tool: COUNCIL, action: 'end', council: codexId, reason: 'Enough for today.' } as never)
+  expect(said(await $.tool.call({ tool: COUNCIL, action: 'score', council: geminiId, score: 9 } as never))).toContain('has ended')
 })

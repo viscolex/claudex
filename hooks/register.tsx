@@ -1871,7 +1871,7 @@ export async function submitSeat(
     throw new Error(
       s.revealed
         ? `Your seat for round ${s.n} of ${thread} is in and revealed. Fix what you agree with, then start round ${s.n + 1} with ${COUNCIL} (action "next").`
-        : `Your seat for round ${s.n} of ${thread} is already in; Codex's score follows when it has scored.`,
+        : say(s.head)`Your seat for round ${s.n} of ${thread} is already in; Codex's score follows when it has scored.`,
     )
   }
   const used = (s.head.mine ?? []).length
@@ -1889,9 +1889,9 @@ export async function submitSeat(
   const round = now2.find(c => c.id === s.last.id) as Consult
   if (round.status === 'done') return councilText(round, now2)
   if (WAITING.has(round.status)) {
-    return `Your seat for council ${thread}, round ${s.n}, is in: ${scoreText(clampScore(seat.score))}/10, sealed. Codex is still scoring; the reveal comes as a message once it has. Carry on meanwhile, but change nothing it is looking at.`
+    return say(s.head)`Your seat for council ${thread}, round ${s.n}, is in: ${scoreText(clampScore(seat.score))}/10, sealed. Codex is still scoring; the reveal comes as a message once it has. Carry on meanwhile, but change nothing it is looking at.`
   }
-  return `Your seat for council ${thread}, round ${s.n}, is in, but Codex's round ${round.status === 'failed' ? 'failed' : 'was stopped'}${round.error ? ` (${round.error})` : ''}. The user can run it again from its card; the reveal then follows by itself.`
+  return say(s.head)`Your seat for council ${thread}, round ${s.n}, is in, but Codex's round ${round.status === 'failed' ? 'failed' : 'was stopped'}${round.error ? ` (${round.error})` : ''}. The user can run it again from its card; the reveal then follows by itself.`
 }
 
 /** What a council's scoreboard says, as Markdown: for Claude's report and a pull request's description. */
@@ -1909,7 +1909,7 @@ export function councilMarkdown(list: Consult[], thread: string) {
     `| Seat | ${shown.map(m => `Round ${m.round}`).join(' | ')} |`,
     `| --- | ${shown.map(() => '---').join(' | ')} |`,
     `| Claude${host.claudeModel ? ` ${host.claudeModel}` : ''} | ${shown.map(m => cell(m.claude, false)).join(' | ')} |`,
-    `| Codex ${codexName(s.head.model)} | ${shown.map(m => cell(m.revealed ? m.codex : undefined, m.codex !== undefined)).join(' | ')} |`,
+    say(s.head)`| Codex ${codexName(s.head.model)} | ${shown.map(m => cell(m.revealed ? m.codex : undefined, m.codex !== undefined)).join(' | ')} |`,
   ].join('\n')
 }
 
@@ -2014,8 +2014,8 @@ export async function nextCouncilRound(
   if (away) throw new Error(away)
   if (s.phase === 'passed') throw new Error(`Council ${thread} has passed: every seat reached ${s.target}. Tell the user; it needs no further round.`)
   if (s.phase === 'ended') throw new Error(`Council ${thread} has ended. Start a new council to score the work again.`)
-  if (s.phase === 'scoring') throw new Error(`Codex is still scoring round ${s.n} of ${thread}; wait for the reveal.`)
-  if (s.phase === 'failed') throw new Error(`Codex's round ${s.n} of ${thread} did not finish. The user can run it again from its card.`)
+  if (s.phase === 'scoring') throw new Error(say(s.head)`Codex is still scoring round ${s.n} of ${thread}; wait for the reveal.`)
+  if (s.phase === 'failed') throw new Error(say(s.head)`Codex's round ${s.n} of ${thread} did not finish. The user can run it again from its card.`)
   if (s.phase === 'seat') throw new Error(`Round ${s.n} of ${thread} is not revealed yet: your seat is not in. ${seatWords(thread, s.target, s.last)}`)
   if ((s.phase === 'limit' || s.phase === 'stalled') && !r.goAhead) {
     throw new Error(
@@ -2025,7 +2025,7 @@ export async function nextCouncilRound(
     )
   }
   const codexThread = latestThread(s.rounds)
-  if (!codexThread) throw new Error(`Council ${thread} has no Codex thread to carry on.`)
+  if (!codexThread) throw new Error(say(s.head)`Council ${thread} has no Codex thread to carry on.`)
   // Each finding named must be the council's: Codex's (F) or a seat's (C).
   const known = allFindings(list, thread).map(x => x.f)
   const norm = (id: string) => id.trim().toUpperCase()
@@ -5006,7 +5006,7 @@ export async function submitMine($: Engine, thread: string, found: Omit<Finding,
   const list = await all($)
   const rounds = threadOf(list, thread)
   const head = rounds[0]
-  if (!head) throw new Error(`No Codex conversation ${thread}.`)
+  if (!head) throw new Error(say(head)`No Codex conversation ${thread}.`)
   if (head.kind !== 'joint') throw new Error(`${thread} is not a joint review; send findings only to one started with kind "joint".`)
   if (head.mine) throw new Error(`Your findings for ${thread} are already in.`)
   const mine: Finding[] = found.map((x, i) => ({ ...x, id: `C${i + 1}`, state: 'open' }))
@@ -5015,12 +5015,12 @@ export async function submitMine($: Engine, thread: string, found: Omit<Finding,
   const now2 = (await find($, head.id)) as Consult
   if (now2.status === 'done') {
     await compareNotes($, thread)
-    return `Your ${plural(mine.length, 'finding')} for ${thread} are in, and Codex had finished its own review. Its findings, unsealed:\n${findingLines(now2.findings, now2)}\nCodex is now comparing them with yours; its comparison arrives as a message. Meanwhile, check its findings against the code and note where you differ.`
+    return say(head)`Your ${plural(mine.length, 'finding')} for ${thread} are in, and Codex had finished its own review. Its findings, unsealed:\n${findingLines(now2.findings, now2)}\nCodex is now comparing them with yours; its comparison arrives as a message. Meanwhile, check its findings against the code and note where you differ.`
   }
   if (WAITING.has(now2.status)) {
-    return `Your ${plural(mine.length, 'finding')} for ${thread} are in and sealed. Codex is still on its own review; when it finishes, it compares notes with yours and you get both as a message. Carry on meanwhile.`
+    return say(head)`Your ${plural(mine.length, 'finding')} for ${thread} are in and sealed. Codex is still on its own review; when it finishes, it compares notes with yours and you get both as a message. Carry on meanwhile.`
   }
-  return `Your ${plural(mine.length, 'finding')} for ${thread} are in, but Codex's own review ${now2.status === 'failed' ? 'failed' : 'was stopped'}${now2.error ? ` (${now2.error})` : ''}. The user can retry it from its card; the comparison then follows by itself.`
+  return say(head)`Your ${plural(mine.length, 'finding')} for ${thread} are in, but Codex's own review ${now2.status === 'failed' ? 'failed' : 'was stopped'}${now2.error ? ` (${now2.error})` : ''}. The user can retry it from its card; the comparison then follows by itself.`
 }
 
 /** Unseals Codex's first round and starts the comparison round. */
@@ -5124,7 +5124,41 @@ export async function recordTriage(
 // ---------------------------------------------------------------------------
 // What Claude reads back
 
+/** A council of three: where the council beside this one stands, and what the work needs to pass. */
+function councilTwinLine(c: Consult, list: Consult[]) {
+  const head = threadOf(list, c.thread)[0]
+  const other = head?.twin ? councilState(list, head.twin) : undefined
+  if (!other) return ''
+  const them = nameOf(other.head)
+  const where = other.phase === 'passed' ? 'has passed' : other.phase === 'ended' ? 'has ended' : other.revealed ? `stands at ${bothScores(other.board[other.n - 1] as CouncilMark).replace('Codex', them)} in round ${other.n}` : `is on round ${other.n}`
+  return `This is one of two councils side by side (a council of three): ${them}'s council ${other.head.thread} ${where}. The work is ready when both pass; between rounds, fix what both found, then call next on each with its own finding ids.`
+}
+
+/** A round asked of both partners side by side: where the other's stands, and how to weigh the two. */
+function twinLine(c: Consult, list: Consult[]) {
+  const head = threadOf(list, c.thread)[0]
+  const rounds = head?.twin ? threadOf(list, head.twin) : []
+  const other = rounds[rounds.length - 1]
+  if (!other) return ''
+  const done = other.status === 'done'
+  if (c.kind === 'task') {
+    return done
+      ? `Both built it, side by side: ${nameOf(other)}'s version is task ${other.thread}, in too. Compare the two patches against the task and the code before you apply either: apply the better one with ${APPLY} and discard the other (or apply one and send it back with action "revise" to take the other's good ideas). Tell the user which you kept and why.`
+      : `Both are building it, side by side: ${nameOf(other)}'s version is task ${other.thread}, ${WAITING.has(other.status) ? 'still working' : `which ${other.status === 'failed' ? 'failed' : 'was stopped'}`}. ${WAITING.has(other.status) ? 'Wait for it before you apply either; then compare the two and keep the better.' : 'Judge this one on its own.'}`
+  }
+  return done
+    ? `${nameOf(other)} answered the same request side by side, in conversation ${other.thread}. Weigh both answers together: what both found counts most; where they differ, check the code.`
+    : `${nameOf(other)} has the same request side by side, in conversation ${other.thread}, ${WAITING.has(other.status) ? 'still working: when its answer comes, weigh the two together' : `which ${other.status === 'failed' ? 'failed' : 'was stopped'}`}.`
+}
+
 export function resultText(c: Consult, list: Consult[]) {
+  const text = resultBody(c, list)
+  const head = threadOf(list, c.thread)[0]
+  const twin = head?.council ? councilTwinLine(c, list) : c.round === 1 || head?.kind === 'joint' ? twinLine(c, list) : ''
+  return twin ? `${text}\n\n${twin}` : text
+}
+
+function resultBody(c: Consult, list: Consult[]) {
   const lines: string[] = []
   if (c.kind === 'task') return taskText(c, fixList(threadOf(list, c.thread)[0]))
   if (c.kind === 'council' && councilState(list, c.thread)) return councilText(c, list)
@@ -13238,8 +13272,8 @@ export const say =
 
 /** What the tools that start work say about the two partners. */
 const PARTNERS_WORDS =
-  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app, which must be open). partner picks one: "codex", "gemini", or "both" (reviews, plans, questions, debugging and visual reviews: one conversation each, side by side; their answers come as separate messages, to weigh together). Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
-const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for joint reviews, build loops or jobs). Default: the user's default partner."
+  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app, which must be open). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
+const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for build loops or jobs). Default: the user's default partner."
 const MODEL_PARAM =
   "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."
 
@@ -13502,7 +13536,11 @@ export const register: Register = (on, options) => {
         type: 'object',
         properties: {
           request: { type: 'string', description: 'The task, as you would hand it to a senior colleague: the goal, where to start, and what done looks like.' },
-          partner: { type: 'string', enum: ['codex', 'gemini'], description: "Who builds it: codex (OpenAI's Codex) or gemini (Google's Gemini, through the Antigravity app). The user's words decide; otherwise the user's default." },
+          partner: {
+            type: 'string',
+            enum: ['codex', 'gemini', 'both'],
+            description: "Who builds it: codex (OpenAI's Codex), gemini (Google's Gemini, through the Antigravity app), or both: each builds its own version in its own worktree, side by side, and you keep the better one. The user's words decide; otherwise the user's default (a default of both applies to reviews, not tasks).",
+          },
           title: { type: 'string', description: 'A short name (up to ~60 characters), shown on the card and in the pane.' },
           context: { type: 'string', description: 'Background Codex cannot see: constraints from the user, decisions made, what to avoid.' },
           files: { type: 'array', items: { type: 'string' }, description: 'Files to start from (repo-relative).' },
@@ -13597,7 +13635,7 @@ export const register: Register = (on, options) => {
     await offer({
       name: 'council',
       description:
-        "Convene a council on a piece of work: you and Codex each review it on your own and score it out of 10, round after round, until every seat reaches the user's bar. Use it when the user asks for a council, in whatever words (\"council this\", \"get it to 9/10\", \"get it to 9.5\", \"score it until it's ready\"); never on your own initiative.\n\n" +
+        "Convene a council on a piece of work: you and Codex (or Gemini, or both: partner) each review it on your own and score it out of 10, round after round, until every seat reaches the user's bar. With partner both it is a council of three: Codex's and Gemini's councils side by side, your one seat in both. Use it when the user asks for a council, in whatever words (\"council this\", \"get it to 9/10\", \"get it to 9.5\", \"score it until it's ready\"); never on your own initiative.\n\n" +
         'How it goes:\n' +
         '- Before you start it, fix what you already know is wrong and run the checks: the council scores the work as it is.\n' +
         `- action "start" (target: the user's bar, default ${COUNCIL_TARGET}; rounds: the most it sits, default ${COUNCIL_ROUNDS}): Codex scores round 1 while you take your seat, reviewing on your own (best in a fresh read-only subagent, so you are not scoring your own work). Hand your seat in with action "score". Codex's score stays sealed from you until yours is in; then both are revealed together and the user sees the scoreboard.\n` +
@@ -13610,6 +13648,11 @@ export const register: Register = (on, options) => {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['start', 'score', 'next', 'end'], description: 'start a council; score: hand in your seat for the current round; next: start the next round after your fixes; end: close it early.' },
+          partner: {
+            type: 'string',
+            enum: ['codex', 'gemini', 'both'],
+            description: "start: who sits with you: codex, gemini, or both (a council of three: two councils side by side, your one seat in both). The user's words decide; otherwise the user's default (a default of both applies to reviews, not councils).",
+          },
           council: { type: 'string', description: 'score, next, end: the council id, like K7Q2.' },
           request: { type: 'string', description: 'start: what the council reviews, and what the work set out to do, as to a senior colleague.' },
           brief: { type: 'string', description: 'start: what the work set out to do, the yardstick both seats score against, when request says more than that. Default: request.' },
@@ -13906,7 +13949,12 @@ export const register: Register = (on, options) => {
         suggestion: x.suggestion?.trim() || undefined,
       }))
       try {
-        return { result: await submitMine($, thread, found, a.my_take) }
+        const first = await submitMine($, thread, found, a.my_take)
+        // A joint review of both partners: the same findings go to the other's review too.
+        const twin = threadOf(await all($), thread)[0]?.twin
+        if (!twin || threadOf(await all($), twin)[0]?.kind !== 'joint' || threadOf(await all($), twin)[0]?.mine) return { result: first }
+        const second = await submitMine($, twin, found, a.my_take)
+        return { result: `${first}\n\nThe same findings went to ${nameOf(threadOf(await all($), twin)[0])}'s review of it, ${twin}:\n${second}` }
       } catch (err) {
         return { deny: message(err) }
       }
@@ -13924,8 +13972,6 @@ export const register: Register = (on, options) => {
       if (!(await $.fs.exists(pic))) return { deny: `Picture not found: ${pic}` }
     }
     if (!replying.length && asked === 'both') {
-      const kind0 = a.kind ?? 'review'
-      if (kind0 === 'joint') return { deny: 'A joint review takes one partner for now: partner "codex" or "gemini". For both of them on it, ask each separately, or hold a council.' }
       if (a.loop || a.job || a.new_job) return { deny: 'A build loop or a job takes one partner: partner "codex" or "gemini".' }
       wait = false
     }
@@ -14012,6 +14058,13 @@ export const register: Register = (on, options) => {
     }
     const { consult, prompt } = started
     const jobNews = jobStarted ? `Started job ${jobStarted} (“${consult.job?.title}”), with this as its first part. ${jobBrief(jobStarted, 'the user')}\n\n` : ''
+    if (twin && consult.kind === 'joint') {
+      launch($, consult.id, prompt)
+      launch($, twin.consult.id, twin.prompt)
+      return {
+        result: `Joint review, three ways: Codex (${codexName(consult.model)}, ${consult.effort}) in ${consult.thread} and Gemini (${codexName(twin.consult.model)}, ${twin.consult.effort}) in ${twin.consult.thread} are each reviewing on their own, and the user watches both live. Now do your own independent review of the same thing; do not wait for them. When you are done, send your findings once with ${ASK} (reply_to "${consult.thread}", mine: your findings, my_take: the solution you propose): they go to both. Each partner's findings stay sealed until yours are in; then each compares notes with yours, and you settle on one solution with both.`,
+      }
+    }
     if (twin) {
       launch($, consult.id, prompt)
       launch($, twin.consult.id, twin.prompt)
@@ -14079,8 +14132,18 @@ export const register: Register = (on, options) => {
     }
     const action = a.action === 'score' || a.action === 'next' || a.action === 'end' ? a.action : 'start'
     const id = String(a.council ?? '').trim().toUpperCase().replace(/-\d+$/, '')
-    const sitting = action === 'start' ? wantedPartner(a.partner, a.model, await read($, prefs)) : partnerOf(threadOf(await all($), id)[0])
-    if (sitting === 'both') return { deny: 'A council sits Claude with one partner for now: partner "codex" or "gemini".' }
+    // A council of three (partner both) sits as two councils side by side, one a partner, with Claude's one seat in both.
+    const named = String(a.partner ?? '').trim().toLowerCase() === 'both'
+    const wanted = action === 'start' ? wantedPartner(a.partner, a.model, await read($, prefs)) : partnerOf(threadOf(await all($), id)[0])
+    const three = action === 'start' && named
+    const sitting: Partner = wanted === 'both' ? 'codex' : wanted
+    /** The council beside this one, in a council of three: its id while it still sits. */
+    const besideOf = async (council: string) => {
+      const list = await all($)
+      const other = threadOf(list, council)[0]?.twin
+      const os = other ? councilState(list, other) : undefined
+      return os && os.phase !== 'passed' && os.phase !== 'ended' ? other : undefined
+    }
     await ensureCwd($)
     if (action !== 'start' && !id) return { deny: `Name the council: council "K7Q2", from the message that started it.` }
     const parked = (Array.isArray(a.parked) ? a.parked : []).map(x => ({ title: String(x?.title ?? '').trim(), detail: String(x?.detail ?? '').trim() || undefined })).filter(x => x.title)
@@ -14095,7 +14158,19 @@ export const register: Register = (on, options) => {
         suggestion: x.suggestion?.trim() || undefined,
       }))
       try {
-        const text = await submitSeat($, id, { score: Number(a.score), summary: String(a.summary ?? '').trim() || `Scored ${scoreText(clampScore(a.score))}/10.`, gap: a.gap, findings: found, parked, toolUseId: e.tool_use_id })
+        const seat = { score: Number(a.score), summary: String(a.summary ?? '').trim() || `Scored ${scoreText(clampScore(a.score))}/10.`, gap: a.gap, findings: found, parked, toolUseId: e.tool_use_id }
+        let text = await submitSeat($, id, seat)
+        // A council of three: the same seat in the council beside it, when its round waits for one.
+        const beside = await besideOf(id)
+        if (beside && !councilState(await all($), beside)?.seatIn) {
+          try {
+            text += `\n\n---\n\nYour seat went into ${nameOf(threadOf(await all($), beside)[0])}'s council beside it, ${beside}, too:\n\n${await submitSeat($, beside, { ...seat, toolUseId: undefined })}`
+          } catch {}
+        }
+        // In a council of three, the result says where the council beside it stands.
+        const now = councilState(await all($), id)
+        const besideLine = now ? councilTwinLine(now.last, await all($)) : ''
+        if (besideLine) text += `\n\n${besideLine}`
         const s = councilState(await all($), id)
         if (s?.revealed) {
           const m = s.board[s.n - 1] as CouncilMark
@@ -14109,14 +14184,16 @@ export const register: Register = (on, options) => {
     }
     if (action === 'end') {
       try {
+        const beside = await besideOf(id)
         await endCouncil($, id, 'claude', String(a.reason ?? '').trim())
+        if (beside) await endCouncil($, beside, 'claude', String(a.reason ?? '').trim()).catch(() => undefined)
         const s = councilState(await all($), id)
         return { result: s ? `Council ${id} is closed (${councilWords(s)}). Tell the user where it stood: the scoreboard, what is still between the work and ${s.target}, and the parked ideas.\n\n${councilMarkdown(await all($), id)}` : `Council ${id} is closed.` }
       } catch (err) {
         return { deny: message(err) }
       }
     }
-    const stop = await guard($, a.go_ahead === true, [sitting])
+    const stop = await guard($, a.go_ahead === true, three ? ['codex', 'gemini'] : [sitting])
     if (stop) return { deny: stop }
     // Claude's own screenshots, for the round this call starts.
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
@@ -14189,6 +14266,31 @@ export const register: Register = (on, options) => {
     }
     const { consult, prompt } = started
     launch($, consult.id, prompt)
+    if (three) {
+      // Gemini's council beside it: the same work, brief, bar and rounds.
+      const other = await startFirst($, {
+        kind: 'council',
+        from: 'claude',
+        toolUseId: e.tool_use_id,
+        title: consult.title,
+        request,
+        context: a.context?.trim() || undefined,
+        lens,
+        scope,
+        files,
+        ...modelFor(p, 'gemini', a.model, a.effort),
+        background: true,
+        images: pictures,
+        targets,
+        council: { target, rounds, brief: a.brief?.trim() || request },
+      })
+      await patch($, consult.id, c => ({ ...c, twin: other.consult.thread }))
+      await patch($, other.consult.id, c => ({ ...c, twin: consult.thread }))
+      launch($, other.consult.id, other.prompt)
+      return {
+        result: `A council of three sits: you, Codex (${codexName(consult.model)}, ${consult.effort}) and Gemini (${codexName(other.consult.model)}, ${other.consult.effort}), up to ${plural(rounds, 'round')}, bar ${target}/10. It runs as two councils side by side, Codex's ${consult.thread} and Gemini's ${other.consult.thread}, with your one seat in both: hand in your seat once (council "${consult.thread}"), and it goes into both. Each partner's score stays sealed until yours is in. Between rounds, fix what both found in scope, then call next on each council with its own finding ids. The work is ready when both councils pass. ${seatWords(consult.thread, target, consult)}`,
+      }
+    }
     return {
       result: voice(consult, `Council ${consult.thread} sits: you and Codex (${consult.model}, ${consult.effort} reasoning), up to ${plural(rounds, 'round')}, bar ${target}/10. Codex is scoring round 1 now; its score stays sealed until yours is in, and the user watches the scoreboard. Tell the user in a line, then: ${seatWords(consult.thread, target, consult)}`),
     }
@@ -14198,8 +14300,12 @@ export const register: Register = (on, options) => {
     const a = e as unknown as { request?: string; title?: string; context?: string; files?: string[]; images?: string[]; from_review?: string; model?: string; effort?: string; wait?: boolean; go_ahead?: boolean; loop?: boolean; job?: string; new_job?: string; partner?: string }
     const request = String(a.request ?? '').trim()
     const p = await read($, prefs)
-    const asked = wantedPartner(a.partner, a.model, p)
-    if (asked === 'both') return { deny: 'A task takes one builder for now: partner "codex" or "gemini".' }
+    // A default of both applies to reviews; a task builds with both only when asked for by name.
+    const named = String(a.partner ?? '').trim().toLowerCase() === 'both'
+    const wanted = wantedPartner(a.partner, a.model, p)
+    const asked: Partner = wanted === 'both' ? 'codex' : wanted
+    const both = named
+    if (both && (a.loop || a.job || a.new_job || a.from_review)) return { deny: 'A side-by-side task (partner both) is a task of its own: no build loop, job or from_review. Pick one partner for those.' }
     if (!request) return { deny: `Give ${PARTNER_NAME[asked]} a task.` }
     // Following on from a conversation: Codex starts from its thread (its latest). Gemini, which Antigravity
     // cannot copy mid-conversation, starts fresh with the review's findings in its context instead.
@@ -14218,7 +14324,7 @@ export const register: Register = (on, options) => {
       }
     }
     await ensureCwd($)
-    const stop = await guard($, a.go_ahead === true, [asked])
+    const stop = await guard($, a.go_ahead === true, both ? ['codex', 'gemini'] : [asked])
     if (stop) return { deny: stop }
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
     for (const pic of pictures) {
@@ -14241,6 +14347,28 @@ export const register: Register = (on, options) => {
       job: jobStarted || a.job?.trim() ? jobFor(await all($), jobStarted || String(a.job)) : undefined,
     })
     if (forkFrom) await patch($, consult.id, c => ({ ...c, forkFrom }))
+    // Both: Gemini builds its own version too, in a worktree of its own, side by side.
+    if (both) {
+      const other = await startFirst($, {
+        kind: 'task',
+        from: 'claude',
+        toolUseId: e.tool_use_id,
+        title: cut(a.title?.trim() || request, 70),
+        request,
+        context: a.context?.trim() || undefined,
+        files: (Array.isArray(a.files) ? a.files : []).map(String),
+        ...modelFor(p, 'gemini', a.model, a.effort),
+        background: true,
+        images: pictures,
+      })
+      await patch($, consult.id, c => ({ ...c, twin: other.consult.thread, background: true }))
+      await patch($, other.consult.id, c => ({ ...c, twin: consult.thread }))
+      launch($, consult.id, prompt)
+      launch($, other.consult.id, other.prompt)
+      return {
+        result: `Both are building it, side by side, each in a worktree of its own: Codex (${codexName(consult.model)}, ${consult.effort}) as task ${consult.thread}, and Gemini (${codexName(other.consult.model)}, ${other.consult.effort}) as task ${other.consult.thread}. The user watches both live. Each version arrives as a message of its own; when both are in, compare the two patches and keep the better one (apply it with ${APPLY}, discard the other). Tell the user both are on it.`,
+      }
+    }
     const jobNews = jobStarted ? `Started job ${jobStarted} (“${consult.job?.title}”), with this task as its first part. ${jobBrief(jobStarted, 'the user')}\n\n` : ''
     if (!wait) {
       launch($, consult.id, prompt)
