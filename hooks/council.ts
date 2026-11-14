@@ -4,15 +4,18 @@
 // them, a line for each seat rising toward the person's bar. Rounds still to
 // sit wait as faint columns, so how far there is to go shows at a glance.
 // When every seat clears the bar, it turns green and both of them hop.
-import { clawd, codexAvatar, codexSprite, confetti, escape, fit, type ClawdMood, type Sprite } from './art'
+import { GEMINI, clawd, codexAvatar, codexSprite, confetti, escape, fit, type ClawdMood, type Sprite } from './art'
+import { geminiAvatar } from './gemini-art'
 import { D, EASE, MONO, SANS, actorColour, arrive, clockCorner, facts, fitKicker, ground, idOf, kicker, kickerWidth, type Actor } from './duet'
 
 export const COUNCIL_HEIGHT = 220
+/** A council of three stands taller: the partners hold their paddles over their heads. */
+export const COUNCIL_TRIO_HEIGHT = 252
 
 /** What a seat's paddle shows: nothing yet, work under way, a sealed score, the score, or no score (its round failed). */
 export type SeatFace = 'waiting' | 'working' | 'sealed' | 'shown' | 'none'
 export type CouncilSeatView = { face: SeatFace; score?: number }
-export type CouncilMarkView = { round: number; claude?: number; codex?: number; revealed: boolean }
+export type CouncilMarkView = { round: number; claude?: number; codex?: number; gemini?: number; revealed: boolean }
 export type CouncilPhaseView = 'scoring' | 'seat' | 'failed' | 'fixing' | 'limit' | 'stalled' | 'passed' | 'ended'
 
 export type CouncilBoard = {
@@ -25,6 +28,9 @@ export type CouncilBoard = {
   phase: CouncilPhaseView
   claude: CouncilSeatView
   codex: CouncilSeatView
+  /** A council of three: Gemini's seat beside Codex's. */
+  gemini?: CouncilSeatView
+  geminiSprite?: Sprite
   headline: string
   facts: (string | [string, string])[]
   /** Work goes on: the paddles' dots run, the current column breathes. */
@@ -102,20 +108,20 @@ function barPill(right: number, y: number, target: number, passed: boolean) {
  * seal, rocking a little. Shown: it flips over at `flip` seconds, the number
  * in its colour against the bar, a tick on it once it clears the bar.
  */
-function paddle(cx: number, cy: number, seat: CouncilSeatView, colour: string, target: number, side: 'left' | 'right', id: string, flip: number, live: boolean) {
+function paddle(cx: number, cy: number, seat: CouncilSeatView, colour: string, target: number, side: 'left' | 'right' | 'up', id: string, flip: number, live: boolean, key: string = side) {
   const w = 46
   const h = 46
   const x = -w / 2
   const y = -h / 2
-  const lean = side === 'left' ? -1 : 1
+  const lean = side === 'left' ? -1 : side === 'right' ? 1 : 0
   const stick = `<path d="M0 ${h / 2 - 1}L${lean * 7} ${h / 2 + 17}" stroke="#d9c8ad" stroke-opacity=".55" stroke-width="3" stroke-linecap="round"/>`
   const back = (rock: boolean) =>
     `<g>${rock ? `<animateTransform attributeName="transform" type="rotate" values="-2.5 0 ${h / 2};2.5 0 ${h / 2};-2.5 0 ${h / 2}" dur="2.8s" repeatCount="indefinite"/>` : ''}` +
     `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${colour}" fill-opacity=".16" stroke="${colour}" stroke-opacity=".85" stroke-width="1.4"/>` +
-    `<g clip-path="url(#${id}-${side}-clip)" stroke="${colour}" stroke-opacity=".22" stroke-width="1.2">${Array.from({ length: 9 }, (_, i) => `<path d="M${x - 20 + i * 9} ${y + h}L${x + 4 + i * 9} ${y}"/>`).join('')}</g>` +
+    `<g clip-path="url(#${id}-${key}-clip)" stroke="${colour}" stroke-opacity=".22" stroke-width="1.2">${Array.from({ length: 9 }, (_, i) => `<path d="M${x - 20 + i * 9} ${y + h}L${x + 4 + i * 9} ${y}"/>`).join('')}</g>` +
     `<circle r="9" fill="${D.violet}"/><circle r="9" fill="none" stroke="#fff" stroke-opacity=".25"/>` +
     `<rect x="-3.6" y="-1" width="7.2" height="5.6" rx="1" fill="${D.ground}"/><path d="M-2.2 -1v-2a2.2 2.2 0 0 1 4.4 0v2" fill="none" stroke="${D.ground}" stroke-width="1.4"/></g>`
-  const clip = `<clipPath id="${id}-${side}-clip"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8"/></clipPath>`
+  const clip = `<clipPath id="${id}-${key}-clip"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8"/></clipPath>`
   let face = ''
   if (seat.face === 'waiting' || seat.face === 'none') {
     face = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#1d1d27" stroke="#fff" stroke-opacity=".14" stroke-dasharray="3 4"/><text y="8" text-anchor="middle" font-size="20" font-weight="800" fill="#fff" fill-opacity=".22">${seat.face === 'none' ? '–' : '?'}</text>`
@@ -155,7 +161,7 @@ function climb(b: CouncilBoard, cx0: number, cx1: number, top: number, base: num
   const xOf = (r: number) => cx0 + (r - 0.5) * step
   // The scale runs from a little under the lowest score (and well under the bar) to 10: scores live high, and a
   // scale from 0 would press them flat against the top.
-  const seen = b.marks.filter(m => m.revealed).flatMap(m => [m.claude, m.codex]).filter((v): v is number => typeof v === 'number')
+  const seen = b.marks.filter(m => m.revealed).flatMap(m => [m.claude, m.codex, m.gemini]).filter((v): v is number => typeof v === 'number')
   const lo = Math.floor(Math.max(0, Math.min(b.target - 4, ...seen.map(v => v - 1))))
   const yOf = (s: number) => base - ((Math.max(lo, s) - lo) / (10 - lo)) * (base - top)
   let out = ''
@@ -190,17 +196,33 @@ function climb(b: CouncilBoard, cx0: number, cx1: number, top: number, base: num
     out += `<path d="M${n1(cx0)} ${n1(by)}H${n1(cx1)}" stroke="${D.you}" stroke-width="1.3" stroke-dasharray="5 4" stroke-opacity=".85"/>`
   }
 
-  // Each seat's line. Two scores too close to tell apart sit side by side rather than one on the other.
-  const touching = (m: CouncilMarkView) => typeof m.claude === 'number' && typeof m.codex === 'number' && Math.abs(yOf(m.claude) - yOf(m.codex)) < 8
+  // Each seat's line. Scores too close to tell apart sit side by side rather than one on the other.
+  const trio = Boolean(b.gemini)
+  const seats = (trio ? ['claude', 'codex', 'gemini'] : ['claude', 'codex']) as ('claude' | 'codex' | 'gemini')[]
+  const SEAT_COLOUR = { claude: D.claude, codex: D.codex, gemini: GEMINI }
+  const SIDE = trio ? { claude: -4, codex: 0, gemini: 4 } : { claude: -3.5, codex: 3.5, gemini: 0 }
+  const near = (m: CouncilMarkView, seat: 'claude' | 'codex' | 'gemini') =>
+    seats.some(o => o !== seat && typeof m[o] === 'number' && typeof m[seat] === 'number' && Math.abs(yOf(m[o] as number) - yOf(m[seat] as number)) < 8)
   const shown = b.marks.filter(m => m.revealed).sort((a, c) => a.round - c.round)
   const latest = shown[shown.length - 1]
   const fresh = latest && latest.round === b.n
-  for (const seat of ['claude', 'codex'] as const) {
-    const colour = seat === 'claude' ? D.claude : D.codex
+  // A council of three labels its newest scores at the right of their dots, stacked apart.
+  const trioLabelY = new Map<string, number>()
+  if (trio && latest) {
+    const wanted = seats.filter(s => typeof latest[s] === 'number').map(s => ({ s, y: yOf(latest[s] as number) + 3.5 })).sort((a, c) => a.y - c.y)
+    let prev = -Infinity
+    for (const w of wanted) {
+      const y = Math.max(w.y, prev + 11)
+      trioLabelY.set(w.s, y)
+      prev = y
+    }
+  }
+  for (const seat of seats) {
+    const colour = SEAT_COLOUR[seat]
     const pts = shown
       .filter(m => typeof m[seat] === 'number')
       .map(m => {
-        return { r: m.round, x: xOf(m.round) + (touching(m) ? (seat === 'claude' ? -3.5 : 3.5) : 0), y: yOf(m[seat] as number), score: m[seat] as number }
+        return { r: m.round, x: xOf(m.round) + (near(m, seat) ? SIDE[seat] : 0), y: yOf(m[seat] as number), score: m[seat] as number }
       })
     if (!pts.length) continue
     const settledPts = fresh ? pts.slice(0, -1) : pts
@@ -212,11 +234,12 @@ function climb(b: CouncilBoard, cx0: number, cx1: number, top: number, base: num
       out += `<path d="M${n1(prev.x)} ${n1(prev.y)}L${n1(last.x)} ${n1(last.y)}" fill="none" stroke="${colour}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${n1(len)}" stroke-dashoffset="${n1(len)}"><animate attributeName="stroke-dashoffset" from="${n1(len)}" to="0" begin="${(reveal + 0.15).toFixed(2)}s" dur=".5s" fill="freeze" ${EASE}/></path>`
     }
     // The newest score's label: over the dot for the higher seat, under it for the lower; equal, both over, apart.
-    const other = latest ? latest[seat === 'claude' ? 'codex' : 'claude'] : undefined
+    // In a council of three, at the right of the dot, stacked so none covers another.
+    const other = trio ? undefined : latest ? latest[seat === 'claude' ? 'codex' : 'claude'] : undefined
     const above = typeof other !== 'number' || last.score >= other
-    const lx = last.x + (typeof other === 'number' && other === last.score ? (seat === 'claude' ? -5 : 5) : 0)
-    const ly = above ? last.y - 8 : last.y + 15
-    const anchor = typeof other === 'number' && other === last.score ? (seat === 'claude' ? 'end' : 'start') : 'middle'
+    const lx = trio ? xOf(last.r) + 12 : last.x + (typeof other === 'number' && other === last.score ? (seat === 'claude' ? -5 : 5) : 0)
+    const ly = trio ? (trioLabelY.get(seat) ?? last.y + 3.5) : above ? last.y - 8 : last.y + 15
+    const anchor = trio ? 'start' : typeof other === 'number' && other === last.score ? (seat === 'claude' ? 'end' : 'start') : 'middle'
     const label = `<text x="${n1(lx)}" y="${n1(ly)}" text-anchor="${anchor}" font-size="10.5" font-weight="800" fill="${colour}" stroke="${D.ground}" stroke-width="3" stroke-linejoin="round" paint-order="stroke">${scoreText(last.score)}</text>`
     for (const p of pts) {
       const newest = p === last
@@ -230,7 +253,7 @@ function climb(b: CouncilBoard, cx0: number, cx1: number, top: number, base: num
       }
     }
   }
-  if (passed && latest) out += confetti(xOf(latest.round), by - 4, reveal + 1, [D.good, D.claude, D.codex, D.you, D.ink])
+  if (passed && latest) out += confetti(xOf(latest.round), by - 4, reveal + 1, [D.good, D.claude, D.codex, ...(trio ? [GEMINI] : []), D.you, D.ink])
   return out
 }
 
@@ -249,12 +272,13 @@ function actorColourOf(b: CouncilBoard) {
  */
 export function councilBoardSvg(b: CouncilBoard, width_: number) {
   const W = Math.round(Math.max(480, width_))
-  const H = COUNCIL_HEIGHT
+  const trio = Boolean(b.gemini)
+  const H = trio ? COUNCIL_TRIO_HEIGHT : COUNCIL_HEIGHT
   const controls = b.controls ?? 0
   const DW = W - controls
   const actor = actorOf(b)
   const colour = actorColourOf(b)
-  const id = idOf('council', W, b.title, b.n, b.phase, b.claude.face, b.codex.face)
+  const id = idOf('council', W, b.title, b.n, b.phase, b.claude.face, b.codex.face, b.gemini?.face)
   const g = ground(id, W, H, colour, { controls, from: actor === 'codex' ? 'right' : 'left' })
 
   const x = 24
@@ -280,19 +304,25 @@ export function councilBoardSvg(b: CouncilBoard, width_: number) {
   const x1 = DW - 14
   const lx = x0 + 34
   const rx = x1 - 38
+  // In a council of three, Codex stands a step in from the end, Gemini at it.
+  const cx = trio ? rx - 74 : rx
   const reveal = 0.25
   const spot = (sx: number, tint: string) =>
     `<path d="M${n1(sx - 10)} 96L${n1(sx + 10)} 96L${n1(sx + 52)} ${floor}L${n1(sx - 52)} ${floor}Z" fill="url(#${id}-cone-${tint.slice(1)})"${b.live ? '><animate attributeName="opacity" values=".75;1;.75" dur="3s" repeatCount="indefinite"/></path>' : '/>'}<ellipse cx="${n1(sx)}" cy="${floor}" rx="52" ry="7" fill="url(#${id}-pool-${tint.slice(1)})"/>`
-  const tints = [...new Set([D.claude, D.codex, D.you, D.good])]
+  const tints = [...new Set([D.claude, D.codex, GEMINI, D.you, D.good])]
   let defs = tints
     .map(t => `<linearGradient id="${id}-cone-${t.slice(1)}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${t}" stop-opacity="0"/><stop offset="1" stop-color="${t}" stop-opacity=".18"/></linearGradient><radialGradient id="${id}-pool-${t.slice(1)}"><stop offset="0" stop-color="${t}" stop-opacity=".45"/><stop offset="1" stop-color="${t}" stop-opacity="0"/></radialGradient>`)
     .join('')
   defs += `<linearGradient id="${id}-floor" x1="${lx}" x2="${rx}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="${D.claude}" stop-opacity=".55"/><stop offset=".5" stop-color="#fff" stop-opacity=".12"/><stop offset="1" stop-color="${D.codex}" stop-opacity=".55"/></linearGradient>`
   let bench = ''
   if (actor === 'claude' || actor === 'both') bench += spot(lx, b.phase === 'passed' ? D.good : D.claude)
-  if (actor === 'codex' || actor === 'both') bench += spot(rx, b.phase === 'passed' ? D.good : D.codex)
+  if (actor === 'codex' || actor === 'both') {
+    bench += spot(cx, b.phase === 'passed' ? D.good : D.codex)
+    if (trio) bench += spot(rx, b.phase === 'passed' ? D.good : GEMINI)
+  }
   bench += `<path d="M${x0} ${floor}H${x1}" stroke="url(#${id}-floor)" stroke-width="1.5"/>`
-  bench += `<ellipse cx="${lx}" cy="${floor + 1}" rx="24" ry="3" fill="#000" opacity=".5"/><ellipse cx="${rx}" cy="${floor + 1}" rx="22" ry="3" fill="#000" opacity=".5"/>`
+  bench += `<ellipse cx="${lx}" cy="${floor + 1}" rx="24" ry="3" fill="#000" opacity=".5"/><ellipse cx="${cx}" cy="${floor + 1}" rx="22" ry="3" fill="#000" opacity=".5"/>`
+  if (trio) bench += `<ellipse cx="${rx}" cy="${floor + 1}" rx="20" ry="3" fill="#000" opacity=".5"/>`
 
   // The two of them: Clawd at the left, Codex at the right; both hop when the council passes.
   const u = 3.1
@@ -302,22 +332,33 @@ export function councilBoardSvg(b: CouncilBoard, width_: number) {
   const bob = `<animateTransform attributeName="transform" type="translate" values="0 0;0 -2.5;0 0" dur="1.3s" repeatCount="indefinite" calcMode="spline" keyTimes="0;.5;1" keySplines=".4 0 .6 1;.4 0 .6 1"/>`
   const party = b.phase === 'passed'
   const codexSize = 62
-  const codexFig = b.codexSprite ? codexSprite(b.codexSprite, rx, floor - codexSize * 0.46, codexSize) : codexAvatar(rx, floor - 17, 15)
+  const codexFig = b.codexSprite ? codexSprite(b.codexSprite, cx, floor - codexSize * 0.46, codexSize) : codexAvatar(cx, floor - 17, 15)
+  const geminiFig = trio ? (b.geminiSprite ? codexSprite(b.geminiSprite, rx, floor - 54 * 0.46, 54) : geminiAvatar(rx, floor - 17, 15)) : ''
   const claudeBack = actor === 'codex' || actor === 'you' || actor === 'none'
   const codexBack = actor === 'claude' || actor === 'you' || actor === 'none'
   bench += `<g opacity="${claudeBack ? 0.7 : 1}"><g>${party ? hop(reveal + 1.05) : ''}${clawd(lx, floor - 5 * u - 1, u, mood)}</g></g>`
   bench += `<g opacity="${codexBack ? 0.7 : 1}"><g>${party ? hop(reveal + 1.2) : b.live && b.codex.face === 'working' ? bob : ''}${codexFig}</g></g>`
+  if (trio) bench += `<g opacity="${codexBack ? 0.7 : 1}"><g>${party ? hop(reveal + 1.35) : b.live && b.gemini?.face === 'working' ? bob : ''}${geminiFig}</g></g>`
 
-  // Their paddles, held up toward the middle; the climb between them.
+  // Their paddles, held up toward the middle (in a council of three, the partners' over their heads); the climb between.
   const py = floor - 58
   const pl = lx + 50
-  const pr = rx - 54
   bench += paddle(pl, py, b.claude, D.claude, b.target, 'left', id, reveal, b.live)
-  // Both flip at once: neither score is seen before the other.
-  bench += paddle(pr, py, b.codex, D.codex, b.target, 'right', id, reveal, b.live)
+  let cx1: number
+  if (trio && b.gemini) {
+    // All three flip at once: no score is seen before the others.
+    const up = floor - 100
+    bench += paddle(cx, up, b.codex, D.codex, b.target, 'up', id, reveal, b.live, 'codex')
+    bench += paddle(rx, up, b.gemini, GEMINI, b.target, 'up', id, reveal, b.live, 'gemini')
+    cx1 = cx - 46
+  } else {
+    const pr = rx - 54
+    // Both flip at once: neither score is seen before the other.
+    bench += paddle(pr, py, b.codex, D.codex, b.target, 'right', id, reveal, b.live)
+    cx1 = pr - 42
+  }
   const cx0 = pl + 42
-  const cx1 = pr - 42
-  if (cx1 - cx0 >= 70) bench += climb(b, cx0, cx1, 112, floor - 28, id, reveal + 0.75)
+  if (cx1 - cx0 >= 70) bench += climb(b, cx0, cx1, trio ? 118 : 112, floor - 28, id, reveal + 0.75)
 
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${SANS}">
@@ -331,12 +372,15 @@ ${line3}
 }
 
 /** A council in one small mark, for list rows: the two latest scores over the bar. */
-export function councilChipSvg(o: { claude?: number; codex?: number; target: number; passed: boolean }, size = 22) {
-  const W = Math.round(size * 2.9)
+export function councilChipSvg(o: { claude?: number; codex?: number; gemini?: number; trio?: boolean; target: number; passed: boolean }, size = 22) {
+  const parts = o.trio ? 3 : 2
+  const W = Math.round(size * (o.trio ? 4.2 : 2.9))
   const H = size
-  const half = (score: number | undefined, x: number, colour: string) => {
+  const each = W / parts
+  const part = (score: number | undefined, i: number, colour: string) => {
     const sc = typeof score === 'number' ? scoreColour(score, o.target) : '#8b8b98'
-    return `<rect x="${x}" y="1" width="${n1(W / 2 - 2)}" height="${H - 2}" rx="${n1((H - 2) / 2.6)}" fill="${colour}" fill-opacity=".14" stroke="${colour}" stroke-opacity=".6"/><text x="${n1(x + (W / 2 - 2) / 2)}" y="${n1(H / 2 + size * 0.2)}" text-anchor="middle" font-size="${n1(size * 0.55)}" font-weight="850" fill="${sc}" font-family="${MONO}">${typeof score === 'number' ? scoreText(score) : '·'}</text>`
+    const x = i * each + (i === 0 ? 0.5 : 1.5)
+    return `<rect x="${n1(x)}" y="1" width="${n1(each - 2)}" height="${H - 2}" rx="${n1((H - 2) / 2.6)}" fill="${colour}" fill-opacity=".14" stroke="${colour}" stroke-opacity=".6"/><text x="${n1(x + (each - 2) / 2)}" y="${n1(H / 2 + size * 0.2)}" text-anchor="middle" font-size="${n1(size * 0.55)}" font-weight="850" fill="${sc}" font-family="${MONO}">${typeof score === 'number' ? scoreText(score) : '·'}</text>`
   }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${SANS}">${half(o.claude, 0.5, D.claude)}${half(o.codex, W / 2 + 1.5, D.codex)}${o.passed ? `<circle cx="${W - 3}" cy="3.5" r="3.5" fill="${D.good}"/>` : ''}</svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${SANS}">${part(o.claude, 0, D.claude)}${part(o.codex, 1, D.codex)}${o.trio ? part(o.gemini, 2, GEMINI) : ''}${o.passed ? `<circle cx="${W - 3}" cy="3.5" r="3.5" fill="${D.good}"/>` : ''}</svg>`
 }

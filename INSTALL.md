@@ -5,7 +5,7 @@ Claude, Codex and Gemini, working together from Claude Code. Claudex brings Code
 app on your own Google plan) into Claude Code, one or both at once:
 
 - reviews and second opinions, and joint reviews where Claude and Codex compare notes
-- Gemini anywhere Codex works, or both side by side: two reviews to weigh, a three-way joint review, a task each builds in its own worktree (Claude keeps the better), and a council of three
+- Gemini anywhere Codex works, or both side by side on one stage: two reviews to weigh on one card, a three-way joint review, a task each builds in its own worktree (Claude keeps the better), and a council of three on one board; pick who, and each one's model and effort, in the pane's New panel
 - councils: Claude and Codex each score the work out of 10, to one decimal, sealed until both are in, round after round until both reach your bar (Claude fixes what is in scope between rounds); on a page, both judge fresh desktop and phone screenshots every round, plus any Claude takes itself
 - tasks Codex builds in its own copy of the repo, which Claude checks and applies (whole or file by file), with one-click undo
 - build loops where they review each other's work, and bigger jobs Claude splits between them, on one board
@@ -22,7 +22,7 @@ by step), and the Claudex pane (`/claudex`). It works on macOS and Windows.
 
 - **Claude Code**, the desktop app or the terminal.
 - **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 3.0 is checked with Codex 0.164 to 0.169, and with Antigravity's agent 2.32.
-- **For Gemini (optional): the Antigravity app**, signed in with your Google account and open while Gemini works.
+- **For Gemini (optional): the Antigravity app**, signed in once with your Google account. It doesn't need to be open: Claudex starts Antigravity's agent itself.
 - **Node.js 20 or newer** (`brew install node` on a Mac).
 - **git.**
 

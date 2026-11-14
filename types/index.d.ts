@@ -484,6 +484,8 @@ export type CodexView = {
   tellWhen?: 'now' | 'next'
   /** The board asks the person to confirm using a free usage reset. */
   resetAsk?: boolean
+  /** On a pair's page (asked of both), whose side is open below the stage: Codex's (the default) or Gemini's. */
+  side?: 'codex' | 'gemini'
 }
 
 /** The person's picks in the pane: they override the settings' defaults. */
@@ -574,7 +576,7 @@ declare module 'claude-code' {
       worktrees: { count: number; bytes: number } | null
       chats: Record<string, CodexChat>
       /** The last poke at the mascots: who, and a count that makes each one new. */
-      poke: { who: '' | 'claude' | 'codex'; n: number }
+      poke: { who: '' | 'claude' | 'codex' | 'gemini'; n: number }
       /** The minute, ticking while idle: what changes with time alone (a cheer ending, Clawd dozing off) is drawn again. */
       minute: number
       /** Codex's version, account and models, as its app server reported them. */

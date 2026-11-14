@@ -81,6 +81,7 @@ import {
 } from './art'
 import { type Bead, type JourneyStep, type Motion, type RowChip, JOURNEY_HEIGHT, MINI_STAGE, PANE_HERO_HEIGHT, duetCardSvg, duetHeroSvg, jobStripSvg, journeySvg, miniStageSvg, moving, rowChipSvg, usageCardSvg, duetResultSvg, duetRowSvg, paneHeroSvg, wordmarkSvg } from './duet'
 import { geminiMascot } from './gemini-art'
+import { TRIO_HEIGHT, trioRowSvg, trioSvg, type TrioSide, type TrioStage } from './trio'
 import { COUNCIL_HEIGHT, type CouncilBoard, type CouncilSeatView, councilBoardSvg, councilChipSvg, scoreText } from './council'
 import type { TileSpec, TilesProps } from './tiles'
 import type { BandHero, BandJob, BandResult, BandRow, Banter, ChipKind, ClawdMood, Family, Gauge, Growing, JobPartState, Mail, PairState, PlanView, Sprite, Stage, SteerView } from './art'
@@ -147,7 +148,7 @@ export const info = atom({ plugin: 'claudex', key: 'info' } as const, null as In
 export const gemini = atom({ plugin: 'claudex', key: 'gemini' } as const, null as GeminiInfo | null)
 /** Every chat using the mod, as their files say (see Chats). */
 export const chats = atom({ plugin: 'claudex', key: 'chats' } as const, {} as Record<string, Chat>)
-export const poke = atom({ plugin: 'claudex', key: 'poke' } as const, { who: '', n: 0 } as { who: '' | 'claude' | 'codex'; n: number })
+export const poke = atom({ plugin: 'claudex', key: 'poke' } as const, { who: '', n: 0 } as { who: '' | 'claude' | 'codex' | 'gemini'; n: number })
 export const minute = atom({ plugin: 'claudex', key: 'minute' } as const, 0)
 
 // Module state: a reload starts it over. What drawings read is in $.state.
@@ -474,9 +475,19 @@ export async function readyFor($: Engine, partner: Partner) {
 }
 
 /** Who the pane's own starts go to: the person's default partner; both, where it fits and they chose both. */
-export function partnersFor(p: Prefs, kind: Kind): Partner[] {
-  if (p.partner === 'both') return kind === 'task' || kind === 'joint' || kind === 'council' ? ['codex'] : ['codex', 'gemini']
+export function partnersFor(p: Prefs, _kind?: Kind): Partner[] {
+  if (p.partner === 'both') return ['codex', 'gemini']
   return [p.partner === 'gemini' ? 'gemini' : 'codex']
+}
+
+/** The person's pick as Claude is told it: who, in the tool's own words. */
+function partnerWords(p: Prefs) {
+  return p.partner === 'both' ? 'both' : p.partner === 'gemini' ? 'gemini' : 'codex'
+}
+
+/** Who, in a sentence for Claude: you and Codex, you and Gemini, or the three of you. */
+function withWhom(p: Prefs) {
+  return p.partner === 'both' ? 'you, Codex and Gemini' : p.partner === 'gemini' ? 'you and Gemini' : 'you and Codex'
 }
 
 /** A warning when a usage window is at 90% or more. */
@@ -1695,6 +1706,124 @@ export function councilState(list: Consult[], thread: string) {
 
 export type CouncilState = NonNullable<ReturnType<typeof councilState>>
 
+/**
+ * Work asked of both partners runs as a pair of threads, one each, linked by `twin`: Codex's half is the one
+ * shown (its row, its card, its page), with Gemini's inside it. A council of three is such a pair.
+ */
+export function isSecondHalf(list: Consult[], thread: string) {
+  const head = threadOf(list, thread)[0]
+  if (!head?.twin || partnerOf(head) !== 'gemini') return false
+  const other = threadOf(list, head.twin)[0]
+  return Boolean(other) && partnerOf(other) === 'codex'
+}
+
+/** The thread shown for a thread: for the Gemini half of a pair, its Codex half. */
+export function shownThread(list: Consult[], thread: string) {
+  return isSecondHalf(list, thread) ? (threadOf(list, thread)[0]?.twin as string) : thread
+}
+
+/** The other half of a pair, seen from the half shown: its rounds, oldest first. */
+export function otherHalf(list: Consult[], thread: string) {
+  const head = threadOf(list, thread)[0]
+  return head?.twin && !isSecondHalf(list, thread) ? threadOf(list, head.twin) : []
+}
+
+/** The pair a round belongs to, as its two halves' latest rounds (Codex's first); nothing for a round asked of one. */
+export function pairOf(list: Consult[], c: Consult): [Consult, Consult] | undefined {
+  const shown = shownThread(list, c.thread)
+  const head = threadOf(list, shown)[0]
+  if (!head?.twin || head.council) return undefined
+  const a = threadOf(list, shown).slice(-1)[0]
+  const b = threadOf(list, head.twin).slice(-1)[0]
+  return a && b ? [a, b] : undefined
+}
+
+/** One partner's side of a pair, as the three-way stage draws it. */
+function sideOf(c: Consult): TrioSide {
+  const pool = spritesOf(c)
+  const st = c.status
+  const state: TrioSide['state'] = st === 'queued' ? 'queued' : WAITING.has(st) ? 'working' : st === 'done' ? 'done' : st === 'failed' ? 'failed' : 'stopped'
+  const step = [...c.steps].reverse().find(s => s.verb !== 'Note' && s.verb !== 'Think')
+  const doing = state === 'working' ? (step ? `${step.verb === 'Read' ? '' : `${step.verb.toLowerCase()} `}${fileName(step.text)}`.trim() : st === 'sending' ? 'starting' : 'thinking') : undefined
+  const approve = c.verdict === 'approve' || c.verdict === 'approve_with_nits'
+  const stamp = state === 'done' ? (c.kind === 'task' ? TASK_STAMP[c.task?.state ?? 'ready'].label : c.verdict ? VERDICT_LABEL[c.verdict] : 'Answered') : undefined
+  const stampColour = state === 'done' ? (c.kind === 'task' ? (c.task?.state === 'applied' ? GOOD : BUILD) : c.verdict ? verdictColour(c.verdict) : colourOf(c)) : undefined
+  const sprite = state === 'working' ? (c.kind === 'task' ? (pool?.work ?? pool?.idle) : (pool?.think ?? pool?.idle)) : state === 'failed' ? (pool?.dizzy ?? pool?.idle) : approve ? (pool?.happy ?? pool?.idle) : pool?.idle
+  return { model: codexName(c.model), state, doing, stamp, stampColour, sprite }
+}
+
+/** A pair on one stage: Claude, and Codex and Gemini side by side, each with where it stands. */
+export function pairStage(list: Consult[], a: Consult, b: Consult, at: number): TrioStage {
+  const head = threadOf(list, a.thread)[0] ?? a
+  const codex = sideOf(a)
+  const gemini = sideOf(b)
+  const work = head.kind === 'task' ? 'building' : head.kind === 'question' ? 'answering' : head.kind === 'plan' ? 'checking the plan' : head.kind === 'debug' ? 'hunting the bug' : 'reviewing'
+  const busy = [a, b].filter(x => WAITING.has(x.status))
+  const done = [a, b].filter(x => x.status === 'done')
+  const headline =
+    done.length === 2
+      ? `Both answered: Codex ${codex.stamp?.toLowerCase()}, Gemini ${gemini.stamp?.toLowerCase()}`
+      : busy.length === 2
+        ? `Both ${work}, each on its own`
+        : busy.length === 1
+          ? `${nameOf(busy[0])} still ${work} · ${nameOf(busy[0] === a ? b : a)} ${(busy[0] === a ? b : a).status === 'done' ? 'answered' : (busy[0] === a ? b : a).status}`
+          : `Neither finished: ${STATUS_TEXT[a.status]}`
+  const live = busy[0]
+  const started = Math.min(a.startedAt ?? a.createdAt, b.startedAt ?? b.createdAt)
+  const finished = Math.max(a.finishedAt ?? 0, b.finishedAt ?? 0)
+  const files = new Set([...a.files, ...b.files]).size
+  return {
+    tag: tagOf(head),
+    title: head.title,
+    headline,
+    ref: head.thread,
+    codex,
+    gemini,
+    time: live ? elapsed(live, at) : span(Math.max(1, Math.round(((finished || at) - started) / 1000))),
+    clock: live ? runSeconds(live, at) : undefined,
+    facts: [head.scope ?? '', files ? plural(files, 'file') + ' read' : '', head.diffstat ?? ''].filter(Boolean),
+    party: done.length === 2 && [a, b].every(x => x.verdict === 'approve' || x.verdict === 'approve_with_nits' || x.task?.state === 'applied'),
+  }
+}
+
+/** A pair's stage as a picture, in the chat or the pane; in the terminal, its gist. */
+function PairView(el: Elements, surface: string, t: TrioStage, columns: number | undefined, key: string) {
+  const { Svg, Text } = el
+  if (surface === 'terminal' || !Svg) {
+    const say = (s: TrioSide) => (s.state === 'done' ? (s.stamp ?? 'answered') : s.state === 'working' ? (s.doing ?? 'working') : s.state)
+    return (
+      <Text color={VIOLET} bold wrap="wrap">
+        {`◆ ${t.tag} · both · ${t.headline} — Codex: ${say(t.codex)} · Gemini: ${say(t.gemini)}`}
+      </Text>
+    )
+  }
+  const room = widthFor(columns)
+  const scene = `${key}|${t.codex.state}:${t.codex.stamp ?? ''}|${t.gemini.state}:${t.gemini.stamp ?? ''}`
+  const drawn = trioSvg({ ...t, clock: t.clock === undefined ? undefined : t.clock - sceneOffset(scene) }, room)
+  const svg = t.codex.state === 'working' || t.gemini.state === 'working' || t.codex.state === 'queued' || t.gemini.state === 'queued' ? drawn : settle(drawn)
+  return scenePicture(el, svg, scene, `Claude, Codex and Gemini: ${t.headline}`, Math.round(svgSize(svg)?.width ?? room))
+}
+
+/** A council of three's Gemini council, seen from its Codex council (the one shown). */
+export function trioOf(list: Consult[], s: CouncilState): CouncilState | undefined {
+  if (!s.head.twin || partnerOf(s.head) === 'gemini') return undefined
+  const t = councilState(list, s.head.twin)
+  return t && partnerOf(t.head) === 'gemini' ? t : undefined
+}
+
+/** Where a council of three stands, from where its two councils stand: done only when both are. */
+function trioPhase(s: CouncilState, g: CouncilState): CouncilPhase {
+  const ps = [s.phase, g.phase]
+  if (ps.every(p => p === 'passed')) return 'passed'
+  if (ps.some(p => p === 'ended')) return 'ended'
+  if (ps.some(p => p === 'scoring')) return 'scoring'
+  if (ps.some(p => p === 'failed')) return 'failed'
+  if (ps.some(p => p === 'seat')) return 'seat'
+  if (ps.some(p => p === 'limit')) return 'limit'
+  if (ps.some(p => p === 'stalled')) return 'stalled'
+  return 'fixing'
+}
+
 /** A council round's verdict, from its score against the bar: what the lists and chips colour it by. */
 function councilVerdict(score: number, target: number, findings: number): Verdict {
   if (score >= target) return findings ? 'approve_with_nits' : 'approve'
@@ -1819,8 +1948,10 @@ async function finishCouncil($: Engine, id: string, reply: CouncilReply, finishe
     const head = list.find(c => c.thread === mine.thread && c.round === 1)
     const target = head?.council?.target ?? COUNCIL_TARGET
     const used = threadFindings(list, mine.thread).length
+    // In a council of three, Gemini's findings are G1, G2…, so one next can name both partners' apart.
+    const letter = head && partnerOf(head) === 'gemini' && head.twin ? 'G' : 'F'
     const findings: Finding[] = reply.findings.map((f, i) => ({
-      id: `F${used + i + 1}`,
+      id: `${letter}${used + i + 1}`,
       severity: f.severity === 'high' || f.severity === 'low' ? f.severity : 'medium',
       title: f.title,
       file: f.file ?? undefined,
@@ -2090,7 +2221,7 @@ export async function nextCouncilRound(
     ),
   ])
   const after = await all($)
-  const prompt = councilNextPrompt({ n, target: s.target, between, theirs: threadFindings(after, thread).filter(f => f.id.startsWith('F')), mine: after.find(c => c.id === s.head.id)?.mine ?? [], targets: s.head.targets, images: r.images })
+  const prompt = councilNextPrompt({ n, target: s.target, between, theirs: threadFindings(after, thread).filter(f => !f.id.startsWith('C')), mine: after.find(c => c.id === s.head.id)?.mine ?? [], targets: s.head.targets, images: r.images })
   await patch($, consult.id, c => ({ ...c, sent: prompt }))
   return { consult: { ...consult, sent: prompt }, prompt }
 }
@@ -6163,17 +6294,18 @@ async function userVisual($: Engine, text: string) {
     $.ui.toast('Give the page URL first, e.g. http://localhost:3000/pricing')
     return
   }
+  const p = await read($, prefs)
+  const who = partnersFor(p, 'visual')
   try {
-    await readyFor($, partnersFor(await read($, prefs), 'visual')[0] as Partner)
+    for (const partner of who) await readyFor($, partner)
   } catch (err) {
     $.ui.toast(message(err))
     return
   }
   await ensureCwd($)
-  const p = await read($, prefs)
   const scope = await describeScope($, 'uncommitted', 'main', 'HEAD', [])
   const page = (targets[0] as { url: string }).url.replace(/^https?:\/\/[^/]+/, '') || '/'
-  const { consult, prompt } = await startFirst($, {
+  const start: Start = {
     kind: 'visual',
     from: 'user',
     title: cut(`Visual review of ${page}`, 70),
@@ -6181,11 +6313,13 @@ async function userVisual($: Engine, text: string) {
     scope,
     lens: 'ux',
     files: [],
-    ...picksFor(p, partnersFor(p, 'visual')[0] as Partner),
+    ...picksFor(p, who[0] as Partner),
     background: true,
     targets,
-  })
+  }
+  const { consult, prompt } = await startFirst($, start)
   launch($, consult.id, prompt)
+  if (who[1]) await twinOf($, consult, start, who[1])
   await setView($, { tab: 'talk', thread: consult.thread, showActivity: '', showBrief: '', start: '', draft: '' })
 }
 
@@ -7505,8 +7639,9 @@ function refreshScenes(scenes: Scene[]) {
 }
 
 /** What can be done with an open finding, wherever it is shown. */
-function FixActions($: Engine, el: Elements, thread: string, f: Finding, mine: boolean, more = true, link = true, quiet = false) {
+function FixActions($: Engine, el: Elements, thread: string, f: Finding, mine: boolean, more = true, link = true, quiet = false, who: Partner = 'codex') {
   const { Box, Button, Text } = el
+  const name = PARTNER_NAME[who]
   // Quiet (a list of many): text buttons, so a page of findings is not a page of pills.
   const look = quiet ? { plain: true as const } : {}
   return (
@@ -7515,10 +7650,10 @@ function FixActions($: Engine, el: Elements, thread: string, f: Finding, mine: b
         <>
           <Text color={WARN}>◐ Fix applied · not checked yet</Text>
           <Button key={`verified-${thread}-${f.id}`} {...look} label="✓ It's fixed" onPress={() => void setFindingState($, thread, f.id, 'fixed')} />
-          <Button key={`recheck-${thread}-${f.id}`} {...look} label="⬡ Codex: recheck" onPress={() => void askRecheck($, thread)} />
+          <Button key={`recheck-${thread}-${f.id}`} {...look} label={`⬡ ${name}: recheck`} onPress={() => void askRecheck($, thread)} />
         </>
       ) : null}
-      <Button key={`codex-fix-${thread}-${f.id}`} {...look} label={f.applied ? '⬡ Codex: fix again' : '⬡ Codex: fix it'} onPress={() => void askFix($, thread, f.id)} />
+      <Button key={`codex-fix-${thread}-${f.id}`} {...look} label={f.applied ? `⬡ ${name}: fix again` : `⬡ ${name}: fix it`} onPress={() => void askFix($, thread, f.id)} />
       <Button
         key={`claude-fix-${thread}-${f.id}`}
         {...look}
@@ -7526,7 +7661,7 @@ function FixActions($: Engine, el: Elements, thread: string, f: Finding, mine: b
         onPress={() =>
           void askClaude(
             $,
-            `Fix ${mine ? 'your own' : "Codex's"} finding ${f.id} from conversation ${thread} (${f.title}${f.file ? `, ${where(f)}` : ''}). ${f.detail}${f.suggestion ? ` Suggested fix: ${f.suggestion}` : ''} Check it against the code first; if you disagree, say why. Record the outcome with ${TRIAGE}.`,
+            `Fix ${mine ? 'your own' : `${name}'s`} finding ${f.id} from conversation ${thread} (${f.title}${f.file ? `, ${where(f)}` : ''}). ${f.detail}${f.suggestion ? ` Suggested fix: ${f.suggestion}` : ''} Check it against the code first; if you disagree, say why. Record the outcome with ${TRIAGE}.`,
           )
         }
       />
@@ -7668,7 +7803,7 @@ function FindingsTab($: Engine, el: Elements, surface: string, list: Consult[], 
                   open: opened.includes(`${thread}:${f.id}`),
                   mine,
                   width: (columns ?? 60) - 6,
-                  actions: away ? <Text dimColor>From {away}: it's fixed from the chat it was started in.</Text> : FixActions($, el, thread, f, mine, true, false, true),
+                  actions: away ? <Text dimColor>From {away}: it's fixed from the chat it was started in.</Text> : FixActions($, el, thread, f, mine, true, false, true, partnerOf(head)),
                   actionsAlways: true,
                 })}
               </Box>
@@ -7704,7 +7839,7 @@ function FindingsTab($: Engine, el: Elements, surface: string, list: Consult[], 
       {picked.length > 0 ? (
         <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap" paddingX={1} backgroundColor={ROW_TOOLS}>
           <Text bold>{picked.length} picked</Text>
-          <Button key="picked-codex" variant="primary" label={`⬡ Codex: fix ${picked.length === 1 ? 'it' : `these ${picked.length}`}`} onPress={() => void askFixes($, pickedRefs)} />
+          <Button key="picked-codex" variant="primary" label={`⬡ ${PARTNER_NAME[partnerOf(picked[0]?.head)]}: fix ${picked.length === 1 ? 'it' : `these ${picked.length}`}`} onPress={() => void askFixes($, pickedRefs)} />
           <Button key="picked-claude" label={`Have Claude fix ${picked.length === 1 ? 'it' : 'them'}`} onPress={() => void claudeFixes()} />
           <Button key="picked-clear" plain dimColor label="Clear" onPress={() => void setView($, { picked: [] })} />
         </Box>
@@ -8177,7 +8312,7 @@ function TaskWork($: Engine, el: Elements, list: Consult[], c: Consult, full: bo
         {work.state === 'applied' &&
           !away &&
           fixedThreads.map(t => (
-            <Button key={`recheck-fix-${c.id}-${t}`} variant="primary" label={`Re-check ${t} with Codex`} onPress={() => void askRecheck($, t)} />
+            <Button key={`recheck-fix-${c.id}-${t}`} variant="primary" label={`Re-check ${t} with ${nameOf(threadOf(list, t)[0])}`} onPress={() => void askRecheck($, t)} />
           ))}
         {fixes.slice(0, 4).map(f => (
           <Button
@@ -8301,6 +8436,62 @@ function councilParked(s: CouncilState) {
 
 /** The board as the art draws it. */
 function councilBoard(list: Consult[], s: CouncilState, at: number, controls = 0): CouncilBoard {
+  const two = councilBoardOf(list, s, at, controls)
+  const g = trioOf(list, s)
+  if (!g) return two
+  // A council of three: Gemini's seat and scores beside Codex's, and where the three stand together.
+  const pool = spritesOf(g.head)
+  const gLive = WAITING.has(g.last.status)
+  const phase = trioPhase(s, g)
+  const seconds = gLive && !WAITING.has(s.last.status) ? runSeconds(g.last, at) : two.clock
+  return {
+    ...two,
+    gemini: seatFaces(g).codex,
+    geminiSprite: gLive ? (pool?.think ?? pool?.idle) : g.phase === 'passed' ? (pool?.happy ?? pool?.idle) : g.phase === 'failed' ? (pool?.dizzy ?? pool?.idle) : pool?.idle,
+    marks: s.board.map((m, i) => {
+      const gm = g.board[i]
+      return { round: m.round, claude: m.claude ?? gm?.claude, codex: m.revealed ? m.codex : undefined, gemini: gm?.revealed ? gm.codex : undefined, revealed: m.revealed || Boolean(gm?.revealed) }
+    }),
+    max: Math.max(s.max, g.max),
+    n: Math.max(s.n, g.n),
+    phase,
+    headline: trioHeadline(s, g, phase),
+    live: two.live || gLive,
+    clock: seconds,
+  }
+}
+
+/** A council of three in a line: the three scores once all are in, and what comes next. */
+function trioHeadline(s: CouncilState, g: CouncilState, phase: CouncilPhase) {
+  const m = s.board[s.n - 1]
+  const gm = g.board[g.n - 1]
+  const scores = m?.revealed && gm?.revealed ? `Claude ${scoreText(m.claude)} · Codex ${scoreText(m.codex)} · Gemini ${scoreText(gm.codex)}` : ''
+  const through = s.phase === 'passed' ? 'Codex is through, Gemini not yet' : g.phase === 'passed' ? 'Gemini is through, Codex not yet' : ''
+  switch (phase) {
+    case 'passed':
+      return `${scores} — the council of three passes`
+    case 'ended':
+      return councilHeadline(s.phase === 'ended' ? s : g)
+    case 'failed':
+      return `${s.phase === 'failed' ? 'Codex' : 'Gemini'} did not score this round`
+    case 'limit':
+      return `${scores || 'Out of rounds'} — out of rounds, below ${s.target}`
+    case 'stalled':
+      return `${scores || 'No better'} — the scores have stalled`
+    case 'fixing':
+      return `${scores}${through ? ` — ${through}` : ` — below ${s.target}: Claude fixes`}`
+    case 'seat':
+      return 'Codex and Gemini have scored · Claude takes its seat'
+    default: {
+      const scoring = [s, g].filter(x => WAITING.has(x.last.status)).map(x => nameOf(x.head))
+      const seat = s.seatIn || g.seatIn
+      return scoring.length === 2 ? (seat ? "Claude's score is in · Codex and Gemini are scoring" : 'All three scoring, each on its own') : `${seat ? "Claude's score is in · " : ''}${scoring[0] ?? 'They'} still scoring`
+    }
+  }
+}
+
+/** The board of a council of two, as the art draws it. */
+function councilBoardOf(list: Consult[], s: CouncilState, at: number, controls = 0): CouncilBoard {
   const faces = seatFaces(s)
   const live = WAITING.has(s.last.status)
   const seconds = runSeconds(s.last, at)
@@ -8329,7 +8520,12 @@ function councilScene(s: CouncilState, where: string) {
 }
 
 /** What the board says aloud, for someone who cannot see it. */
-function councilAlt(s: CouncilState) {
+function councilAlt(s: CouncilState, list: Consult[] = []) {
+  const g = list.length ? trioOf(list, s) : undefined
+  if (g) {
+    const rounds = s.board.map((m, i) => (m.revealed && g.board[i]?.revealed ? `round ${m.round}: Claude ${scoreText(m.claude)}, Codex ${scoreText(m.codex)}, Gemini ${scoreText(g.board[i]?.codex)}` : '')).filter(Boolean)
+    return `Council of three, bar ${s.target} out of 10, round ${Math.max(s.n, g.n)} of ${Math.max(s.max, g.max)}. ${trioHeadline(s, g, trioPhase(s, g))}.${rounds.length ? ` Scores so far: ${rounds.join('; ')}.` : ''}`
+  }
   const rounds = s.board.filter(m => m.revealed).map(m => `round ${m.round}: Claude ${scoreText(m.claude)}, Codex ${scoreText(m.codex)}`)
   return `Council, bar ${s.target} out of 10, round ${s.n} of ${s.max}. ${councilHeadline(s)}.${rounds.length ? ` Scores so far: ${rounds.join('; ')}.` : ''}`
 }
@@ -8346,20 +8542,25 @@ function CouncilBoardView(el: Elements, surface: string, list: Consult[], s: Cou
     )
   }
   const room = widthFor(columns)
-  const key = councilScene(s, where)
+  const g = trioOf(list, s)
+  const key = `${councilScene(s, where)}${g ? `|${g.n}:${g.phase}:${g.seatIn}:${g.last.status}` : ''}`
   const board = councilBoard(list, s, at)
   const drawn = tint(councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - sceneOffset(key) }, room), s.head)
   const svg = s.phase === 'passed' || s.phase === 'ended' ? settle(drawn) : drawn
   const size = svgSize(svg) ?? { width: room, height: COUNCIL_HEIGHT }
-  return scenePicture(el, svg, key, councilAlt(s), Math.round(size.width))
+  return scenePicture(el, svg, key, councilAlt(s, list), Math.round(size.width))
 }
 
 /** A council's two latest scores as a small mark for list rows; a dot in the terminal. */
-function CouncilChip(el: Elements, surface: string, s: CouncilState, size = 18) {
+function CouncilChip(el: Elements, surface: string, s: CouncilState, size = 18, list_: Consult[] = []) {
   const { Svg, Text } = el
   const m = [...s.board].reverse().find(x => x.revealed)
   if (surface === 'terminal' || !Svg) return <Text color={s.phase === 'passed' ? GOOD : VIOLET}>⚖</Text>
-  const svg = councilChipSvg({ claude: m?.claude, codex: m?.codex, target: s.target, passed: s.phase === 'passed' }, size)
+  const g = trioOf(list_, s)
+  const gm = g ? [...g.board].reverse().find(x => x.revealed) : undefined
+  const svg = g
+    ? councilChipSvg({ claude: m?.claude ?? gm?.claude, codex: m?.codex, gemini: gm?.codex, trio: true, target: s.target, passed: s.phase === 'passed' && g.phase === 'passed' }, size)
+    : councilChipSvg({ claude: m?.claude, codex: m?.codex, target: s.target, passed: s.phase === 'passed' }, size)
   return <Svg source={svg} alt={m ? `Claude ${scoreText(m.claude)}, Codex ${scoreText(m.codex)}, bar ${s.target}` : `Council, bar ${s.target}`} width={svgSize(svg)?.width ?? size * 2} height={size} />
 }
 
@@ -8371,7 +8572,7 @@ function CouncilActions($: Engine, el: Elements, list: Consult[], s: CouncilStat
   const over = s.phase === 'passed' || s.phase === 'ended'
   return (
     <Box key={`council-actions-${where}-${thread}`} flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-      {running && <Button key={`council-stop-${where}-${thread}`} label="■ Stop Codex" onPress={() => void stopConsult($, running.id)} />}
+      {running && <Button key={`council-stop-${where}-${thread}`} label={`■ Stop ${nameOf(running)}`} onPress={() => void stopConsult($, running.id)} />}
       {(s.phase === 'limit' || s.phase === 'stalled') && <Button key={`council-more-${where}-${thread}`} variant="primary" label="Sit 2 more rounds" onPress={() => void grantRounds($, thread, 2)} />}
       {s.phase === 'failed' && s.last.sent && <Button key={`council-retry-${where}-${thread}`} variant="primary" label="↻ Run the round again" onPress={() => void askRetry($, s.last.id)} />}
       {over && (
@@ -8557,11 +8758,17 @@ function CouncilDetail($: Engine, el: Elements, surface: string, columns: number
         <Button key="back" plain dimColor autoFocus label="‹ Conversations" onPress={() => void setView($, { thread: '', tell: '' })} />
         <Text dimColor>
           {thread} · {codexName(s.last.model)} · {s.head.effort}
+          {trioOf(list, s) ? ` · ${codexName((trioOf(list, s) as CouncilState).last.model)} · ${(trioOf(list, s) as CouncilState).head.effort}` : ''}
         </Text>
       </Box>
       <Text bold wrap="wrap">
         {s.head.title}
       </Text>
+      {trioOf(list, s) && (
+        <Text dimColor wrap="wrap">
+          A council of three: Claude, Codex and Gemini each score on their own; it passes when all three reach the bar.
+        </Text>
+      )}
       {MoveTag(el, moveOf(list, thread), Math.max(20, (columns ?? 60) - 14))}
       {CouncilBoardView(el, surface, list, s, columns, 'pane', at)}
       <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
@@ -8604,6 +8811,16 @@ function CouncilDetail($: Engine, el: Elements, surface: string, columns: number
         </Box>
       )}
       {[...s.rounds].reverse().map(c => CouncilRound($, el, list, s, c, s.rounds.indexOf(c), v, at, columns, shots[c.id]))}
+      {(() => {
+        const g = trioOf(list, s)
+        if (!g) return null
+        return (
+          <Box key={`council-gemini-${thread}`} flexDirection="column" gap={1} marginTop={1}>
+            {Label(el, `Gemini's rounds · ${g.head.thread}`, `label-gemini-${thread}`)}
+            {[...g.rounds].reverse().map(c => CouncilRound($, el, list, g, c, g.rounds.indexOf(c), v, at, columns, shots[c.id]))}
+          </Box>
+        )
+      })()}
     </Box>
   )
 }
@@ -8813,6 +9030,29 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
       </Box>
     )
   }
+  // Asked of both partners: one card, the three of them on one stage, Codex's half and then Gemini's.
+  const pair = c.round === 1 ? pairOf(list, c) : undefined
+  if (pair && pair[0].thread === c.thread) {
+    const at0 = Date.now()
+    const t = pairStage(list, pair[0], pair[1], at0)
+    const second = threadOf(list, pair[1].thread)[0] as Consult
+    return (
+      <Box flexDirection="column">
+        {PairView(el, e.surface, t, e.viewport?.columns, `pair-card:${c.thread}`)}
+        {await consultCardOf($, e, el, list, c, { inPair: true })}
+        <Box flexDirection="column" marginTop={1}>
+          {Label(el, `Gemini's side · ${second.thread}`, `pair-second-${second.thread}`)}
+          {await consultCardOf($, e, el, list, second, { inPair: true, second: true })}
+        </Box>
+      </Box>
+    )
+  }
+  return consultCardOf($, e, el, list, c)
+}
+
+/** One conversation's card; in a pair, without its own stage (the pair's is over both), the second without the request. */
+async function consultCardOf($: Engine, e: any, el: Elements, list: Consult[], c: Consult, o: { inPair?: boolean; second?: boolean } = {}) {
+  const { Box, Text, Button, Markdown } = el
   const at = Date.now()
   const v = await read($, view)
   const rounds = threadOf(list, c.thread)
@@ -8822,7 +9062,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
   const cardKey = `card:${c.id}`
   const isSettled = settled(c, list)
   const expanded = (v.expanded ?? []).includes(cardKey)
-  if (isSettled && !expanded) {
+  if (isSettled && !expanded && !o.inPair) {
     return (
       <Box flexDirection="row" gap={1} alignItems="center">
         {Chip(el, e.surface, chipKind(joint && head.agreed ? { ...c, verdict: 'approve' } : c), 16)}
@@ -8867,8 +9107,8 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
   const shotsRow = await ShotsRow($, el, e.surface, head.shots ? head : c)
   return (
     <Box flexDirection="column">
-      {StageView(el, e.surface, stage, e.viewport?.columns, `Claude and Codex: ${STATUS_TEXT[(running ?? c).status]}`, 1.2, `card:${c.id}`, true)}
-      <Box flexDirection="column" paddingLeft={1} marginTop={1}>
+      {!o.inPair && StageView(el, e.surface, stage, e.viewport?.columns, `Claude and ${nameOf(c)}: ${STATUS_TEXT[(running ?? c).status]}`, 1.2, `card:${c.id}`, true)}
+      {!o.second && <Box flexDirection="column" paddingLeft={1} marginTop={1}>
         {Speaker(el, asker, partnerOf(c), `${KIND_LABEL[c.kind]} · ${c.thread}${c.round > 1 ? ` round ${c.round}` : ''}${lens}`)}
         <Box paddingLeft={2}>
           <Text wrap="wrap">{c.round > 1 ? c.request : cut(c.request, 360)}</Text>
@@ -8878,7 +9118,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
             key={`plan-toggle-${c.id}`}
             plain
             dimColor
-            label={v.showBrief === planKey ? '▾ Hide the plan' : `▸ Show the plan Codex ${c.status === 'done' ? 'reviewed' : 'is reviewing'}`}
+            label={v.showBrief === planKey ? '▾ Hide the plan' : `▸ Show the plan ${nameOf(c)} ${c.status === 'done' ? 'reviewed' : 'is reviewing'}`}
             onPress={() => void update($, view, x => ({ ...x, showBrief: x.showBrief === planKey ? '' : planKey }))}
           />
         )}
@@ -8891,7 +9131,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
         )}
         {(c.images?.length ?? 0) > 0 && <Text dimColor>With {plural(c.images?.length ?? 0, 'picture')}: {(c.images ?? []).map(fileName).join(', ')}</Text>}
         {c.evidence && <Text dimColor>With the output that shows the problem ({plural(c.evidence.split(/\r?\n/).length, 'line')})</Text>}
-      </Box>
+      </Box>}
 
       {shotsRow as any}
 
@@ -8957,7 +9197,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
                   thread: c.thread,
                   full: false,
                   open: opened.includes(`${c.thread}:${f.id}`),
-                  actions: f.state === 'open' ? FixActions($, el, c.thread, f, false, false) : undefined,
+                  actions: f.state === 'open' ? FixActions($, el, c.thread, f, false, false, true, false, partnerOf(c)) : undefined,
                 }),
               ),
               closed.length > 0 && (
@@ -8996,7 +9236,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
       )}
 
       <Box flexDirection="row" gap={1} paddingLeft={1} marginTop={1} flexWrap="wrap" alignItems="center">
-        {running && <Button key={`stop-${c.id}`} label="■ Stop Codex" onPress={() => void stopConsult($, running.id)} />}
+        {running && <Button key={`stop-${c.id}`} label={`■ Stop ${nameOf(c)}`} onPress={() => void stopConsult($, running.id)} />}
         {canRetry && <Button key={`retry-${c.id}`} variant="primary" label="↻ Retry" onPress={() => void askRetry($, c.id)} />}
         {canRecheck && <Button key={`recheck-${c.id}`} label="Re-check the fixes" onPress={() => void askRecheck($, c.thread)} />}
         <Button key={`open-${c.id}`} plain label="Open in the pane ›" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread, showActivity: '', showBrief: '' })} />
@@ -9986,7 +10226,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   // Any other task's finished version is Claude's to check and apply: that shows until Claude settles it.
   const waitingTask = finished && !loopNow && finished.kind === 'task' && finished.task?.state === 'ready' && latestTask(list, finished.thread)?.id === finished.id ? finished : undefined
   // A council's round landed: its board shows until the council moves on (or the person dismisses it).
-  const finishedCouncil = finished ? councilState(list, finished.thread) : undefined
+  const finishedCouncil = finished ? councilState(list, shownThread(list, finished.thread)) : undefined
   const fresh = finished && !waitingJoint && !waitingLoop && !waitingTask && !finishedCouncil ? finished : undefined
   // What waits on the person, across this project's threads.
   // Counted as the pane's list shows them (this chat's, unless all chats are picked), so the count and where it leads agree.
@@ -10002,7 +10242,15 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     const job = jobOfRun(c)
     return job && jobThreads(list, job.id).length > 1 ? [job.id] : []
   }))]
-  const loose = talks.filter(c => !jobsLive.includes(jobOfRun(c)?.id ?? ''))
+  // A pair asked of both partners has one strip: its Codex half's (or Gemini's, while only that one runs).
+  const shownOnce = new Set<string>()
+  const loose = talks.filter(c => {
+    if (jobsLive.includes(jobOfRun(c)?.id ?? '')) return false
+    const shown = shownThread(list, c.thread)
+    if (shownOnce.has(shown)) return false
+    shownOnce.add(shown)
+    return true
+  })
   const jobParts = jobsLive.map(id => jobThreads(list, id).map(t => partOf(list, t).state))
   // What the landing's buttons depend on: the task's version and the open findings.
   const freshWork = finished?.kind === 'task' ? latestTask(list, finished.thread)?.task : undefined
@@ -10076,7 +10324,9 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       const buttons = folded ? given : [...(given as unknown[]), <Button key="band-fold" plain dimColor label="▴" onPress={() => setSmall(true)} />]
       folded = true
       const ownId = /([A-Z0-9]{4}(?:-\d+)?)$/.exec(key)?.[1]
-      const owner = ownId ? list.find(x => x.id === ownId) : undefined
+      const found = ownId ? list.find(x => x.id === ownId) : undefined
+      // A pair's picture shows both partners in their own colours: it takes neither's look.
+      const owner = found && !threadOf(list, found.thread)[0]?.twin ? found : undefined
       const alt = voice(owner, given_alt)
       const scene = `${key}|${alt}`
       const svg = tint(draw(sceneOffset(scene)), owner)
@@ -10155,12 +10405,19 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         ]),
       )
     }
-    const councilLive = jobs === 1 && loose[0]?.kind === 'council' ? councilState(list, loose[0].thread) : undefined
+    const councilLive = jobs === 1 && loose[0]?.kind === 'council' ? councilState(list, shownThread(list, loose[0].thread)) : undefined
     if (councilLive && loose[0]) {
       // One council round: its board, live.
       const c = loose[0]
       const board = councilBoard(list, councilLive, at, BAND_CONTROLS)
-      rows.push(strip(`band-${c.id}`, councilAlt(councilLive), since => councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - since }, W), controls(c), permitAnswers(c), true))
+      rows.push(strip(`band-${c.id}`, councilAlt(councilLive, list), since => councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - since }, W), controls(c), permitAnswers(c), true))
+    } else if (jobs === 1 && loose[0] && pairOf(list, loose[0])) {
+      // One pair asked of both: the three of them on one stage.
+      const c = loose[0]
+      const [a, b] = pairOf(list, c) as [Consult, Consult]
+      const t = pairStage(list, a, b, at)
+      const running = [a, b].find(x => WAITING.has(x.status)) ?? c
+      rows.push(strip(`band-pair-${a.id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running), permitAnswers(running), true))
     } else if (jobs === 1 && loose[0]) {
       // One job: the stage in small.
       const c = loose[0]
@@ -10172,6 +10429,13 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       )
     } else {
       for (const c of loose.slice(0, Math.max(0, 2 - rows.length))) {
+        const pairNow = pairOf(list, c)
+        if (pairNow) {
+          const t = pairStage(list, pairNow[0], pairNow[1], at)
+          const running = pairNow.find(x => WAITING.has(x.status)) ?? c
+          rows.push(strip(`band-pair-${pairNow[0].id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioRowSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running), permitAnswers(running)))
+          continue
+        }
         const row = bandRow(list, c, at)
         const seconds = runSeconds(c, at)
         rows.push(strip(`band-${c.id}`, `Codex: ${row.tag}, ${row.title}. ${row.doing}${said(row)}`, since => duetRowSvg({ ...row, clock: seconds === undefined ? undefined : seconds - since, steer: steerAt(row.steer, since) }, W), controls(c), permitAnswers(c)))
@@ -10244,7 +10508,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       const labels = [...(more ? ['2 more rounds'] : []), 'Details', '✕']
       const room = Math.max(BAND_CONTROLS, Math.round(28 + labels.reduce((w, l) => w + l.length * 7.6 + 34, 0)))
       rows.push(
-        strip(`band-council-${finished.id}`, councilAlt(s), () => councilBoardSvg(councilBoard(list, s, at, room), W), [
+        strip(`band-council-${finished.id}`, councilAlt(s, list), () => councilBoardSvg(councilBoard(list, s, at, room), W), [
           ...(more
             ? [
                 <Button
@@ -10538,6 +10802,14 @@ const PAIR_WORDS: Record<PairState, string> = { idle: 'idle', working: 'at work'
 /** How long nothing has to happen before Clawd dozes off in the header. */
 const DOZE_MS = 3 * 60 * 60_000
 
+/** The most-used of Gemini's quotas in Antigravity, in a few words ("5-hour 40% used"), or nothing. */
+function gemLeft(gem: GeminiInfo | null) {
+  const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
+  const low = buckets.sort((x, y) => (x.left as number) - (y.left as number))[0]
+  if (!low) return ''
+  return `${low.window === '5h' ? '5-hour' : low.window === 'weekly' ? 'week' : low.window} ${Math.round((1 - (low.left as number)) * 100)}% used`
+}
+
 /** Gemini's line in the pane: whether Antigravity runs, its plan, and how much of its Gemini quota is used. */
 function GeminiFacts(el: Elements, gem: GeminiInfo | null) {
   const { Text } = el
@@ -10570,7 +10842,7 @@ function Board(
   u: Usage | null,
   p: Prefs,
   wt: { count: number; bytes: number } | null,
-  pk: { who: '' | 'claude' | 'codex'; n: number },
+  pk: { who: '' | 'claude' | 'codex' | 'gemini'; n: number },
   inf: Info | null = null,
   /** The threads the lists show (this chat's, or all chats'): what "needs you" counts. */
   scope?: string[],
@@ -10866,7 +11138,9 @@ function Board(
   const lastHead = lastDone ? (threadOf(list, lastDone.thread)[0] ?? lastDone) : undefined
   const lastWords = lastDone && lastHead
     ? `Last: ${KIND_LABEL[lastHead.kind]} · ${cut(lastHead.title, 40)} · ${lastDone.kind === 'task' && lastDone.task ? TASK_STAMP[lastDone.task.state].label : lastHead.agreed ? 'Agreed' : lastDone.verdict ? VERDICT_LABEL[lastDone.verdict] : 'answered'} · ${ago(lastDone.finishedAt as number)}`
-    : 'Ask Claude for Codex’s view in the chat, or start something here.'
+    : gem?.running && gem.signedIn
+      ? 'Ask Claude for Codex’s or Gemini’s view in the chat, or start something here.'
+      : 'Ask Claude for Codex’s view in the chat, or start something here.'
   const leadRow = lead ? bandRow(list, lead, Date.now()) : undefined
   // One truth for every surface: the most pressing move first (the person's OK, Codex's question, Codex at work,
   // a picture being painted, what waits on the person, then Claude's turn), else at rest.
@@ -10880,8 +11154,8 @@ function Board(
       ? 'Codex asks Claude'
       : leadRow
         ? runningHere.length > 1
-          ? `Codex is on ${plural(runningHere.length, 'thing')}`
-          : cut(leadRow.doing, 60)
+          ? `${runningHere.every(c => partnerOf(c) === 'gemini') ? 'Gemini is' : runningHere.some(c => partnerOf(c) === 'gemini') ? 'Codex and Gemini are' : 'Codex is'} on ${plural(runningHere.length, 'thing')}`
+          : cut(voice(lead, leadRow.doing), 60)
         : painting.length
           ? painting.length > 1
             ? `Codex is painting ${painting.length} pictures`
@@ -10925,6 +11199,18 @@ function Board(
       permit: Boolean(permitting),
       party: won && !live,
       ...(poked ? { codexSprite: poked.sprite ?? sprite, claudeMood: poked.mood, banter: poked.banter } : {}),
+      ...(pk.who === 'gemini' && pokedScene?.poke ? { codexSprite: sprite, claudeMood: 'happy' as ClawdMood, banter: undefined } : {}),
+      // Gem beside Codex once Gemini is ready: at work while Gemini works, reacting when poked.
+      ...(gem?.running && gem.signedIn
+        ? {
+            gem: (() => {
+              const pool = geminiMascot()
+              const busy = runningHere.some(c => partnerOf(c) === 'gemini')
+              const poke = pk.who === 'gemini' && pokedScene?.poke ? pokedScene.poke : undefined
+              return { sprite: poke ? (pk.n % 2 ? pool.dizzy : pool.happy) : busy ? pool.work : won && !live ? pool.happy : dozing ? pool.idle : pool.idle, says: poke ? poke.lines[0] : undefined, live: busy }
+            })(),
+          }
+        : {}),
     },
     W,
   )
@@ -10950,11 +11236,12 @@ function Board(
         {needYou.length > 0 && (
           <Button key="board-need-you" plain label={`● ${needYou.length} need${needYou.length === 1 ? 's' : ''} you ›`} onPress={() => void setView($, { tab: needTalk ? 'talk' : 'tasks', show: 'you', thread: '', start: '' })} />
         )}
-        {asking && <Button key="board-asking" plain label="Codex’s question ›" onPress={() => void openPane($, { tab: asking.kind === 'task' ? 'tasks' : 'talk', thread: asking.thread })} />}
+        {asking && <Button key="board-asking" plain label={`${nameOf(asking)}’s question ›`} onPress={() => void openPane($, { tab: asking.kind === 'task' ? 'tasks' : 'talk', thread: asking.thread })} />}
         <Box flexGrow={1} />
         {/* Boop either of them: they react on the stage above. */}
         {pictures && <Button key="poke-claude" plain dimColor label="♥ Clawd" onPress={() => void pokeMascot($, 'claude')} />}
         {pictures && <Button key="poke-codex" plain dimColor label="♥ Codex" onPress={() => void pokeMascot($, 'codex')} />}
+        {pictures && gem?.running && gem.signedIn && <Button key="poke-gemini" plain dimColor label="♥ Gemini" onPress={() => void pokeMascot($, 'gemini')} />}
         {!pictures && usageMark}
         <Button key="board-more" plain dimColor label={open ? 'Usage & settings ▴' : 'Usage & settings ▾'} onPress={toggle} />
       </Box>
@@ -10971,7 +11258,14 @@ function Board(
 // ---------------------------------------------------------------------------
 // Poking the mascots: the one poked jumps and speaks, the other answers; then they idle again.
 
-const POKE_LINES: Record<'claude' | 'codex', [string, string][]> = {
+const POKE_LINES: Record<'claude' | 'codex' | 'gemini', [string, string][]> = {
+  gemini: [
+    ['Sparkle!', 'Show-off.'],
+    ['Twins say hi!', 'Hi, twins.'],
+    ['I was reading!', 'Sorry, Gem.'],
+    ['Boop detected.', 'Boop confirmed.'],
+    ['Shiny, right?', 'Very.'],
+  ],
   claude: [
     ['Hey!', 'Hehe. Boop.'],
     ['That tickles!', 'Back to work?'],
@@ -10990,7 +11284,7 @@ const POKE_LINES: Record<'claude' | 'codex', [string, string][]> = {
 
 let pokeTimer: Timer | undefined
 
-async function pokeMascot($: Engine, who: 'claude' | 'codex') {
+async function pokeMascot($: Engine, who: 'claude' | 'codex' | 'gemini') {
   const n = (await read($, poke)).n + 1
   await update($, poke, () => ({ who, n }))
   // Long enough for both lines; then back to idle, unless another poke came since.
@@ -11001,10 +11295,11 @@ async function pokeMascot($: Engine, who: 'claude' | 'codex') {
 }
 
 /** The pair in the header: who is poked, how each reacts, and the lines they trade. */
-function pokeScene(pk: { who: '' | 'claude' | 'codex'; n: number }, live: boolean) {
+function pokeScene(pk: { who: '' | 'claude' | 'codex' | 'gemini'; n: number }, live: boolean) {
   if (!pk.who) return { sprite: live ? mascot?.work : mascot?.idle, mood: (live ? 'watch' : 'idle') as ClawdMood, poke: undefined }
   const lines = POKE_LINES[pk.who]
   const said = lines[pk.n % lines.length] as [string, string]
+  if (pk.who === 'gemini') return { sprite: live ? mascot?.work : mascot?.idle, mood: 'happy' as ClawdMood, poke: { who: pk.who, n: pk.n, lines: said } }
   return pk.who === 'claude'
     ? { sprite: mascot?.happy ?? mascot?.idle, mood: 'shock' as ClawdMood, poke: { who: pk.who, n: pk.n, lines: said } }
     : { sprite: (pk.n % 2 ? mascot?.dizzy : mascot?.wave) ?? mascot?.idle, mood: 'happy' as ClawdMood, poke: { who: pk.who, n: pk.n, lines: said } }
@@ -11012,6 +11307,74 @@ function pokeScene(pk: { who: '' | 'claude' | 'codex'; n: number }, live: boolea
 
 async function persistPrefs($: Engine) {
   await $.store.set('prefs', await read($, prefs))
+}
+
+/**
+ * The New panel's "Who" and model rows: Codex, Gemini or both (where it fits), and each chosen partner's
+ * model and effort. Every change is saved as the person's pick, so the next start begins from it.
+ */
+function WhoRows($: Engine, el: Elements, row: (label: string, value: unknown) => unknown, p: Prefs, gem: GeminiInfo | null, inf: Info | null, choice: StartChoice, who: Who) {
+  const { Box, Text, Select } = el
+  // The pick is offered where the start can take it: not a follow-up (its conversation's partner goes on).
+  const choose = geminiPickable(p, gem) && !BOUND.has(choice)
+  const pairable = PAIRABLE.has(choice)
+  const save = (fn: (x: Prefs) => Prefs) => void update($, prefs, fn).then(() => persistPrefs($))
+  if (!Select) return row('Model', `${codexName(p.model)} · ${p.effort} reasoning`)
+  const codexModels = inf?.models?.length ? inf.models.map(m => ({ id: m.id, name: m.name, efforts: m.efforts })) : MODELS.map(id => ({ id, name: codexName(id), efforts: EFFORTS }))
+  const gemModels = gem?.models ?? []
+  const pick = (partner: Partner) => {
+    const models = partner === 'gemini' ? gemModels : codexModels
+    const model = partner === 'gemini' ? p.geminiModel || GEMINI_DEFAULT.model : p.model
+    const effort = partner === 'gemini' ? p.geminiEffort || GEMINI_DEFAULT.effort : p.effort
+    const efforts = models.find(m => m.id === model)?.efforts?.length ? (models.find(m => m.id === model)?.efforts as string[]) : partner === 'gemini' ? ['low', 'medium', 'high'] : EFFORTS
+    return (
+      <Box key={`confirm-pick-${partner}`} flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+        <Text bold color={partner === 'gemini' ? GEMINI : CODEX}>
+          {PARTNER_NAME[partner]}
+        </Text>
+        <Select
+          key={`confirm-model-${partner}`}
+          value={model}
+          options={[...new Set([model, ...models.map(m => m.id)])].map(m => ({ value: m, label: models.find(x => x.id === m)?.name ?? codexName(m) }))}
+          onSelect={(value: string) =>
+            save(x => {
+              const offered = models.find(m => m.id === value)?.efforts ?? []
+              if (partner === 'gemini') return { ...x, geminiModel: value, ...(offered.length && !offered.includes(x.geminiEffort ?? '') ? { geminiEffort: offered.includes('high') ? 'high' : (offered[0] as string) } : {}) }
+              return { ...x, model: value, ...(offered.length && !offered.includes(x.effort) ? { effort: offered.includes('high') ? 'high' : (offered[0] as string) } : {}) }
+            })
+          }
+        />
+        <Select
+          key={`confirm-effort-${partner}`}
+          value={effort}
+          options={[...new Set([effort, ...efforts])].map(x => ({ value: x, label: x }))}
+          onSelect={(value: string) => save(x => (partner === 'gemini' ? { ...x, geminiEffort: value } : { ...x, effort: value }))}
+        />
+      </Box>
+    )
+  }
+  return (
+    <Box flexDirection="column">
+      {choose &&
+        row(
+          'Who',
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+            <Select
+              key="confirm-who"
+              value={p.partner === 'both' && pairable ? 'both' : who}
+              options={[
+                { value: 'codex', label: 'Codex' },
+                { value: 'gemini', label: 'Gemini' },
+                ...(pairable ? [{ value: 'both', label: choice === 'council' ? 'Both: a council of three' : choice === 'task' ? 'Both: each builds, keep the better' : 'Both, side by side' }] : []),
+              ]}
+              onSelect={(value: string) => save(x => ({ ...x, partner: value as Prefs['partner'] }))}
+            />
+            <Text dimColor>{p.partner === 'both' && !pairable ? 'one partner here: Codex · saved as your default' : gem && !gem.signedIn && who !== 'codex' ? 'sign in to Antigravity once first' : 'saved as your default'}</Text>
+          </Box>,
+        )}
+      {row('Model', <Box flexDirection="column">{who === 'both' ? [pick('codex'), pick('gemini')] : pick(who)}</Box>)}
+    </Box>
+  )
 }
 
 /** The chosen pill's fill: a quiet slate, so the choice reads as selected rather than as a button to press. */
@@ -11221,7 +11584,16 @@ function ThreadRows($: Engine, el: Elements, surface: string, list: Consult[], t
     ]
     return (
       <Box key={`row-${t}`} flexDirection="row" gap={1}>
-        {council ? CouncilChip(el, surface, council) : Chip(el, surface, chipKind(current))}
+        {council ? (
+          CouncilChip(el, surface, council, 18, list)
+        ) : pairOf(list, current) ? (
+          <Box flexDirection="row" gap={0}>
+            {Chip(el, surface, chipKind((pairOf(list, current) as [Consult, Consult])[0]))}
+            {Chip(el, surface, chipKind((pairOf(list, current) as [Consult, Consult])[1]))}
+          </Box>
+        ) : (
+          Chip(el, surface, chipKind(current))
+        )}
         <Box flexDirection="column" flexShrink={1} flexGrow={1}>
           {renaming ? (
             <Box flexDirection="row" gap={1} alignItems="center">
@@ -11394,7 +11766,7 @@ function ListBar($: Engine, el: Elements, list: Consult[], o: { label: string; a
 }
 
 /** Nothing in this chat's list: say so, and the way to the others' when they have some. */
-function EmptyHere($: Engine, el: Elements, o: { noun: string; all: number; mixed: boolean; hint: string; starts?: StartChoice[] }) {
+function EmptyHere($: Engine, el: Elements, o: { noun: string; all: number; mixed: boolean; hint: string; starts?: StartChoice[]; p: Prefs }) {
   const { Box, Text, Button } = el
   if (o.mixed && o.all > 0) {
     return (
@@ -11415,9 +11787,9 @@ function EmptyHere($: Engine, el: Elements, o: { noun: string; all: number; mixe
           <Text bold>Try one</Text>
           {o.starts.map(choice => (
             <Box key={`empty-start-${choice}`} flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-              <Button key={`empty-pick-${choice}`} plain label={`› ${STARTS[choice].title}`} onPress={() => void chooseStart($, choice)} />
+              <Button key={`empty-pick-${choice}`} plain label={`› ${startSpec(choice, whoStarts(choice, o.p)).title}`} onPress={() => void chooseStart($, choice)} />
               <Text dimColor wrap="truncate-end">
-                {STARTS[choice].says}
+                {startSpec(choice, whoStarts(choice, o.p)).says}
               </Text>
             </Box>
           ))}
@@ -11524,6 +11896,18 @@ function ThreadList($: Engine, el: Elements, surface: string, list: Consult[], t
     ...days.flatMap(d => (d.threads.length ? [Label(el, d.day, `label-${d.day}`), ThreadRows($, el, surface, list, d.threads, v, columns)] : [])),
   ]
 }
+/**
+ * Both, from the pane: the same start to the other partner, side by side, the two linked as twins
+ * (one pair card, one row, one page). It asks what the first asked, from the same scope, with its own picks.
+ */
+async function twinOf($: Engine, first: Consult, s: Start, partner: Partner) {
+  const p = await read($, prefs)
+  const other = await startFirst($, { ...s, ...picksFor(p, partner), loop: undefined, job: undefined })
+  await patch($, first.id, c => ({ ...c, twin: other.consult.thread }))
+  await patch($, other.consult.id, c => ({ ...c, twin: first.thread }))
+  launch($, other.consult.id, other.prompt)
+}
+
 async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: string, extra: { scope?: string; lens?: Lens; loop?: Loop } = {}) {
   await ensureCwd($)
   const p = await read($, prefs)
@@ -11555,7 +11939,7 @@ async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: 
           ? "Review of Claude's changes"
           : 'Review of my uncommitted changes'
       : cut(text, 70)
-  const { consult, prompt } = await startFirst($, {
+  const start: Start = {
     kind,
     from: 'user',
     title,
@@ -11566,15 +11950,11 @@ async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: 
     ...picksFor(p, who[0] as Partner),
     background: true,
     loop: extra.loop,
-  })
+  }
+  const { consult, prompt } = await startFirst($, start)
   launch($, consult.id, prompt)
   // Both: the same request to the other partner, side by side.
-  if (who[1]) {
-    const other = await startFirst($, { kind, from: 'user', title, request, scope, lens: kind === 'review' ? (extra.lens ?? p.lens) : undefined, files, ...picksFor(p, who[1]), background: true })
-    await patch($, consult.id, c => ({ ...c, twin: other.consult.thread }))
-    await patch($, other.consult.id, c => ({ ...c, twin: consult.thread }))
-    launch($, other.consult.id, other.prompt)
-  }
+  if (who[1]) await twinOf($, consult, start, who[1])
   await setView($, { tab: kind === 'task' ? 'tasks' : 'talk', thread: consult.thread, showActivity: '', showBrief: '', start: '', draft: '' })
 }
 
@@ -11752,6 +12132,72 @@ const STARTS: Record<StartChoice, { title: string; says: string; button: string;
   },
 }
 
+/** Who a start from the pane goes to. */
+type Who = Partner | 'both'
+
+/** The starts that can run as a pair, the same work to Codex and Gemini side by side: not loops, jobs, follow-ups or pictures. */
+const PAIRABLE = new Set<StartChoice>(['changes', 'session', 'branch', 'visual', 'plan', 'brief', 'question', 'joint', 'task', 'council'])
+
+/** Starts that go on with one conversation: its partner does them, whatever the pick. */
+const BOUND = new Set<StartChoice>(['fix', 'another', 'retry', 'reply', 'recheck'])
+
+/**
+ * Who a start from the pane goes to: the person's pick (saved in prefs), where the start can take it.
+ * Pictures are Codex's; a fix, another try, a re-run, reply or re-check goes on with its conversation's partner;
+ * loops and jobs have one partner, Codex when the pick is both.
+ */
+function whoStarts(choice: StartChoice, p: Prefs, list: Consult[] = [], pending?: Pending): Who {
+  if (STARTS[choice].kind === 'image') return 'codex'
+  if (pending && BOUND.has(choice)) {
+    const thread = pending.choice === 'fix' ? pending.fixes?.[0]?.thread : pending.thread
+    const round = pending.round ? list.find(c => c.id === pending.round) : undefined
+    const head = round ?? (thread ? threadOf(list, thread)[0] : undefined)
+    if (head) return partnerOf(head)
+  }
+  if (p.partner === 'both') return PAIRABLE.has(choice) ? 'both' : 'codex'
+  return p.partner === 'gemini' ? 'gemini' : 'codex'
+}
+
+/** Gemini can be picked in the pane: Antigravity is installed or running, or the pick is already Gemini's. */
+function geminiPickable(p: Prefs, gem: GeminiInfo | null) {
+  return Boolean(gem?.installed || gem?.running || (p.partner && p.partner !== 'codex'))
+}
+
+/** A start's words for both partners at once, where "Codex" alone would not read right. */
+const BOTH_STARTS: Partial<Record<StartChoice, { title?: string; says?: string; button?: string }>> = {
+  changes: { says: "Everything you haven't committed yet: staged, unstaged and new files. Codex and Gemini each review it, side by side." },
+  session: { says: 'Only the files Claude wrote or edited in this conversation, not your other changes. Codex and Gemini each review them, side by side.' },
+  branch: { says: 'Every commit since this branch left main, plus anything uncommitted. Codex and Gemini each review it, side by side.' },
+  visual: { says: 'Claudex screenshots the page at desktop and phone size; Codex and Gemini each judge it with your changes, side by side. A second URL compares it with how it was.' },
+  plan: { says: 'The plan Claude wrote most recently, checked against the code by Codex and Gemini, side by side, before anything is built.' },
+  brief: { says: 'Paste the text, or the path to a file. Codex and Gemini each check it against the code, side by side.' },
+  question: { title: 'Ask Codex and Gemini a question about the code', says: 'Both read the repository to answer, side by side. They change nothing.', button: 'Ask both' },
+  joint: { title: 'Investigate together: Claude, Codex and Gemini', says: 'Each looks on its own, then the three compare notes and agree on a fix. Claude starts it in the chat.' },
+  task: {
+    title: 'Give Codex and Gemini the same task',
+    says: "Each builds it on its own, in its own copy of the repo, side by side. Claude checks both diffs and applies the better one, or sends one back with notes.",
+    button: 'Hand it to both',
+  },
+  council: {
+    title: 'Convene a council of three',
+    says: 'Claude, Codex and Gemini each score the work out of 10, sealed until all are in. Below your bar, Claude fixes what is in scope, runs the checks, and they score it again, round after round, until all three reach it.',
+  },
+}
+
+/** A start's title, words, button and placeholder, for who it goes to. */
+function startSpec(choice: StartChoice, who: Who) {
+  const spec = STARTS[choice]
+  if (who === 'codex' || spec.kind === 'image') return spec
+  if (who === 'both') return { ...spec, ...BOTH_STARTS[choice] }
+  const swap = (t?: string) => t?.replace(/\bCodex\b/g, 'Gemini')
+  return { ...spec, title: swap(spec.title) as string, says: swap(spec.says) as string, button: swap(spec.button) as string, input: swap(spec.input) }
+}
+
+/** Who, in words: Codex, Gemini, or Codex and Gemini. */
+function whoName(who: Who) {
+  return who === 'both' ? 'Codex and Gemini' : PARTNER_NAME[who]
+}
+
 const BUILD_STARTS = { label: 'Build something', choices: ['together', 'pair', 'claudeBuilds', 'task'] as StartChoice[] }
 
 const TALK_STARTS: { label: string; choices: StartChoice[] }[] = [
@@ -11867,6 +12313,7 @@ async function confirmStart($: Engine, pending: Pending, typed: string) {
     return
   }
   await setView($, { start: '', draft: '' })
+  const p = await read($, prefs)
   if (pending.choice === 'changes' || pending.choice === 'session' || pending.choice === 'branch') await userStart($, 'review', '', { scope: pending.scope })
   else if (pending.choice === 'plan') await userPlanReview($, '')
   else if (pending.choice === 'brief') await userPlanReview($, text)
@@ -11876,13 +12323,13 @@ async function confirmStart($: Engine, pending: Pending, typed: string) {
   else if (pending.choice === 'claudeBuilds') {
     await askClaude(
       $,
-      `Build this, then have Codex review it in a build loop (I started it from the Claudex pane):\n\n${text}\n\nWhen it is built and works, ask Codex to review your changes (kind "review", scope "session", loop: true). Fix what you agree with, then ask it to check again (recheck), until it approves. Then tell me where it landed.`,
+      `Build this, then have ${whoName(whoStarts('claudeBuilds', p))} review it in a build loop (I started it from the Claudex pane):\n\n${text}\n\nWhen it is built and works, ask ${whoName(whoStarts('claudeBuilds', p))} to review your changes (kind "review", scope "session", loop: true, partner: "${whoStarts('claudeBuilds', p)}"). Fix what you agree with, then ask it to check again (recheck), until it approves. Then tell me where it landed.`,
     )
   } else if (pending.choice === 'together') {
     // A job of its own, so its parts show together on one board.
     const job = await newJob($, text)
     await setView($, { tab: 'tasks', thread: '' })
-    await askClaude($, `Let's do this together with Codex (I started it from the Claudex pane):\n\n${text}\n\n${jobBrief(job, 'me')}`)
+    await askClaude($, `Let's do this together with ${whoName(whoStarts('together', p))} (I started it from the Claudex pane):\n\n${text}\n\n${jobBrief(job, 'me')}`)
   }
   else if (pending.choice === 'fix' && pending.fixes?.length) await startFixes($, pending.fixes)
   else if (pending.choice === 'recheck' && pending.thread) await userReply($, pending.thread, 'recheck', undefined, pending.effort)
@@ -11903,16 +12350,16 @@ async function confirmStart($: Engine, pending: Pending, typed: string) {
       const brief = text.replace(/\bhttps?:\/\/[^\s"'<>]+/g, '').replace(/\s+/g, ' ').trim()
       await askClaude(
         $,
-        `Convene a council on how ${page?.url} looks and works (I started it from the Claudex pane)${before ? `, against how it was at ${before.url}` : ''}: you and Codex each score it out of 10 until both reach ${target}, up to ${plural(rounds, 'round')}.${brief ? `\n\nWhat it set out to do: ${brief}` : ' Take what it set out to do from our conversation.'}\n\nClaudex screenshots the page at desktop and phone size every round, for both of you. If a view or state matters that a plain page load won't show (a menu open, a signed-in page, an error), screenshot it yourself and pass it in images. Start it with ${COUNCIL} (action "start", url: "${page?.url}"${before ? `, before_url: "${before.url}"` : ''}, target: ${target}, rounds: ${rounds}).`,
+        `Convene a council on how ${page?.url} looks and works (I started it from the Claudex pane)${before ? `, against how it was at ${before.url}` : ''}: ${withWhom(p)} each score it out of 10 until ${p.partner === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${brief ? `\n\nWhat it set out to do: ${brief}` : ' Take what it set out to do from our conversation.'}\n\nClaudex screenshots the page at desktop and phone size every round, for both of you. If a view or state matters that a plain page load won't show (a menu open, a signed-in page, an error), screenshot it yourself and pass it in images. Start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", url: "${page?.url}"${before ? `, before_url: "${before.url}"` : ''}, target: ${target}, rounds: ${rounds}).`,
       )
       return
     }
     await askClaude(
       $,
-      `Convene a council on ${COUNCIL_SCOPES[scope]?.words ?? 'the changes'} (I started it from the Claudex pane): you and Codex each score it out of 10 until both reach ${target}, up to ${plural(rounds, 'round')}.${text ? `\n\nWhat it set out to do: ${text}` : ' Take what it set out to do from our conversation.'}\n\nFirst fix anything you already know is wrong and run the checks. Then start it with ${COUNCIL} (action "start", target: ${target}, rounds: ${rounds}, scope: "${scope}").`,
+      `Convene a council on ${COUNCIL_SCOPES[scope]?.words ?? 'the changes'} (I started it from the Claudex pane): ${withWhom(p)} each score it out of 10 until ${p.partner === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${text ? `\n\nWhat it set out to do: ${text}` : ' Take what it set out to do from our conversation.'}\n\nFirst fix anything you already know is wrong and run the checks. Then start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", target: ${target}, rounds: ${rounds}, scope: "${scope}").`,
     )
   } else if (pending.choice === 'joint') {
-    await askClaude($, `Let's look into this together with Codex (a joint review): you and Codex each review it on your own, then compare notes and debate to one solution.\n\n${text}`)
+    await askClaude($, `Let's look into this together (a joint review, partner "${partnerWords(p)}"): ${withWhom(p)} each review it on your own, then compare notes and debate to one solution.\n\n${text}`)
   }
 }
 
@@ -12062,8 +12509,9 @@ async function openStartMenu($: Engine) {
 }
 
 /** The list of what can be started, grouped, each saying what it does and what it would cover now. */
-function StartMenu($: Engine, el: Elements, groups: { label: string; choices: StartChoice[] }[], v: View) {
+function StartMenu($: Engine, el: Elements, groups: { label: string; choices: StartChoice[] }[], v: View, p: Prefs) {
   const { Box, Text, Button } = el
+  const words = (choice: StartChoice) => startSpec(choice, whoStarts(choice, p))
   let facts: Partial<Record<StartChoice, MenuFact>> | undefined
   try {
     facts = v.menu ? (JSON.parse(v.menu) as Partial<Record<StartChoice, MenuFact>>) : undefined
@@ -12072,7 +12520,7 @@ function StartMenu($: Engine, el: Elements, groups: { label: string; choices: St
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" gap={1}>
         <Box flexDirection="column" flexShrink={1}>
-          <Text bold>What should Codex do?</Text>
+          <Text bold>What should {whoName(p.partner === 'both' ? 'both' : p.partner === 'gemini' ? 'gemini' : 'codex')} do?</Text>
           <Text dimColor wrap="wrap">
             Pick one. The next step shows exactly what it covers; nothing runs until you press Start.
           </Text>
@@ -12088,7 +12536,7 @@ function StartMenu($: Engine, el: Elements, groups: { label: string; choices: St
             return (
               <Box key={`start-${choice}`} flexDirection="column" paddingLeft={1}>
                 <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-                  <Button key={`start-pick-${choice}`} label={STARTS[choice].title} dimColor={fact?.tone === 'empty'} onPress={() => void chooseStart($, choice)} />
+                  <Button key={`start-pick-${choice}`} label={words(choice).title} dimColor={fact?.tone === 'empty'} onPress={() => void chooseStart($, choice)} />
                   {checking && <Text dimColor>checking…</Text>}
                   {fact && (
                     <Text color={fact.tone === 'warn' ? WARN : undefined} dimColor={fact.tone === 'empty'}>
@@ -12098,7 +12546,7 @@ function StartMenu($: Engine, el: Elements, groups: { label: string; choices: St
                 </Box>
                 <Box paddingLeft={1}>
                   <Text dimColor wrap="wrap">
-                    {STARTS[choice].says}
+                    {words(choice).says}
                   </Text>
                 </Box>
               </Box>
@@ -12111,17 +12559,19 @@ function StartMenu($: Engine, el: Elements, groups: { label: string; choices: St
 }
 
 /** The confirm step: what Codex looks at, with which model, for how long and at what cost. Nothing runs before Start. */
-function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, v: View, p: Prefs, u: Usage | null) {
+function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, v: View, p: Prefs, u: Usage | null, gem: GeminiInfo | null = null, inf: Info | null = null) {
   const { Box, Text, Button, Input, Select } = el
   const many = pending.choice === 'fix' && (pending.fixes?.length ?? 0) > 1
+  const who = whoStarts(pending.choice, p, list, pending)
+  const name = whoName(who)
   const spec = many
     ? {
         ...STARTS.fix,
-        title: `Let Codex fix these ${pending.fixes?.length} findings`,
-        says: "Codex fixes them together in its own copy of the repo, one diff for all of them. Claude checks it and applies it once it's right, which marks them fixed.",
-        button: 'Hand them to Codex',
+        title: `Let ${name} fix these ${pending.fixes?.length} findings`,
+        says: `${name} fixes them together in its own copy of the repo, one diff for all of them. Claude checks it and applies it once it's right, which marks them fixed.`,
+        button: `Hand them to ${name}`,
       }
-    : STARTS[pending.choice]
+    : startSpec(pending.choice, who)
   const again = AGAIN.has(pending.choice)
   const runKind = pending.runKind ?? (spec.kind === 'image' ? undefined : spec.kind)
   const isReview = spec.kind === 'review' && !again
@@ -12189,8 +12639,9 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
                   />
                 </Box>,
               )
-            : pending.choice !== 'joint' &&
-              row('Model', pending.model ? `${codexName(pending.model)} · ${pending.effort ?? p.effort} reasoning (the conversation's own)` : `${codexName(p.model)} · ${p.effort} reasoning (change it above)`)}
+            : pending.model
+              ? row('Model', `${codexName(pending.model)} · ${pending.effort ?? p.effort} reasoning (the conversation's own)`)
+              : WhoRows($, el, row, p, gem, inf, pending.choice, who)}
         {host.cwd && spec.kind !== 'image' && row('Project', fileName(host.cwd))}
         {isReview &&
           Select &&
@@ -12228,7 +12679,7 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
                 options={[10, 9.5, 9, 8.5, 8, 7.5, 7, 6].map(n => ({ value: String(n), label: `${n} / 10` }))}
                 onSelect={(value: string) => void setView($, { start: JSON.stringify({ ...pending, target: Number(value) }) })}
               />
-              <Text dimColor>both seats must reach it</Text>
+              <Text dimColor>{who === 'both' ? 'all three seats must reach it' : 'both seats must reach it'}</Text>
             </Box>,
           )}
         {pending.choice === 'council' &&
@@ -12247,7 +12698,7 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
           )}
         {pending.choice === 'council' && pending.scope === 'page' && row('Needs', 'your dev server running, and Playwright in this project (npm i -D playwright) with Chrome or Edge')}
         {pending.choice === 'council' && row('Between', 'Claude fixes what is in scope and runs the checks. Ideas beyond the brief are parked, not taken on.')}
-        {pending.choice === 'council' && row('Ends', 'when both reach the bar. Out of rounds, or if the scores stall, Claude asks you first.')}
+        {pending.choice === 'council' && row('Ends', `when ${who === 'both' ? 'all three' : 'both'} reach the bar. Out of rounds, or if the scores stall, Claude asks you first.`)}
         {looping &&
           row(
             'Ends',
@@ -12255,12 +12706,14 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
               ? 'when Claude approves it and applies it to your files'
               : pending.choice === 'together'
                 ? 'when both agree it is done and production-ready'
-                : 'when Codex approves',
+                : `when ${name} approves`,
           )}
         {looping && row('Checks in', `if they go ${CHECK_IN_ROUNDS} rounds without agreeing, Claude asks you before going on`)}
         {row(
-          'Codex can',
-          pending.choice === 'claudeBuilds'
+          who === 'both' ? 'Both can' : `${name} can`,
+          who === 'both' && runKind === 'task'
+            ? 'edit their own copies of the repo; Claude checks both and applies the better one'
+            : pending.choice === 'claudeBuilds'
             ? 'read only; Claude edits your files'
             : pending.choice === 'together'
               ? 'edit its own copies of the repo; Claude edits your files and applies what they agree on'
@@ -12277,7 +12730,10 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
                   : 'read only',
         )}
         {row('Takes', pending.choice === 'council' ? "2–6 minutes a round, plus Claude's fixes between them" : looping ? (codexBuilds ? 'a few minutes a round' : pending.choice === 'together' ? 'as long as the job needs' : "Claude's build, then 2–6 minutes a review") : spec.kind === 'image' ? 'about a minute' : usual ? `usually about ${usual}` : runKind === 'task' ? 'a few minutes' : '2–6 minutes')}
-        {row('Uses', `your Codex quota${looping || pending.choice === 'council' ? ', one run per round' : ''}${top ? ` · ${windowName(top.minutes)} ${Math.round(top.percent)}% used so far` : ''}`)}
+        {row(
+          'Uses',
+          `${who === 'both' ? 'your Codex and Gemini quotas' : who === 'gemini' ? 'your Gemini quota (Google AI, through Antigravity)' : 'your Codex quota'}${looping || pending.choice === 'council' ? ', one run per round' : ''}${top && who !== 'gemini' ? ` · Codex ${windowName(top.minutes)} ${Math.round(top.percent)}% used so far` : ''}${who !== 'codex' && gemLeft(gem) ? ` · Gemini ${gemLeft(gem)}` : ''}`,
+        )}
       </Box>
       {pending.warnings.map((w, i) => (
         <Text key={`confirm-warn-${i}`} color={WARN} wrap="wrap">
@@ -12423,10 +12879,50 @@ export function threadMarkdown(list: Consult[], thread: string) {
   return lines.join('\n')
 }
 
-function ConversationDetail($: Engine, el: Elements, surface: string, columns: number | undefined, list: Consult[], thread: string, v: any, at: number, shots?: unknown) {
+function ConversationDetail($: Engine, el: Elements, surface: string, columns: number | undefined, list: Consult[], thread: string, v: any, at: number, shots?: unknown, half = false): any {
   const { Box, Text, Button, Markdown, Input, Code } = el
   const council = councilState(list, thread)
   if (council) return CouncilDetail($, el, surface, columns, list, council, v, at, (shots ?? {}) as Record<string, unknown>)
+  // A pair asked of both: the three of them on one stage, then each partner's conversation, Codex's first.
+  const pairHere = !half ? pairOf(list, threadOf(list, thread).slice(-1)[0] as Consult) : undefined
+  if (pairHere) {
+    const t = pairStage(list, pairHere[0], pairHere[1], at)
+    // One side at a time below the stage (each side's page keys its own findings and buttons).
+    // Opened on Gemini's half (from its card), its side first; else the side last picked here.
+    const side = (v.side ?? (partnerOf(threadOf(list, thread)[0]) === 'gemini' ? 'gemini' : 'codex')) === 'gemini' ? 1 : 0
+    const open = pairHere[side] as Consult
+    const tab = (i: 0 | 1) => {
+      const c = pairHere[i] as Consult
+      const rs = threadOf(list, c.thread)
+      const last = rs[rs.length - 1] as Consult
+      const state = rs.some(r => WAITING.has(r.status)) ? 'working' : last.status === 'failed' ? 'failed' : last.status === 'done' ? `${threadFindings(list, c.thread).filter(f => f.state === 'open').length} open` : last.status
+      return (
+        <Button
+          key={`pair-side-${i ? 'gemini' : 'codex'}`}
+          {...(side === i ? { variant: 'primary' as const } : { plain: true as const })}
+          label={`${PARTNER_NAME[i ? 'gemini' : 'codex']}'s side · ${state}`}
+          onPress={() => void setView($, { side: i ? 'gemini' : 'codex', showActivity: '', showBrief: '' })}
+        />
+      )
+    }
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          <Button key="back" plain dimColor autoFocus label={t.tag === 'Task' ? '‹ Tasks' : '‹ Conversations'} onPress={() => void setView($, { thread: '', tell: '', side: undefined })} />
+          <Text dimColor>Asked of both · {pairHere[0].thread} and {pairHere[1].thread}</Text>
+        </Box>
+        <Text bold wrap="wrap">
+          {t.title}
+        </Text>
+        {PairView(el, surface, t, columns, `pair-pane:${pairHere[0].thread}`)}
+        <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
+          {tab(0)}
+          {tab(1)}
+        </Box>
+        {ConversationDetail($, el, surface, columns, list, open.thread, v, at, side ? undefined : shots, true)}
+      </Box>
+    )
+  }
   const rounds = threadOf(list, thread)
   const head = rounds[0] as Consult
   const last = rounds[rounds.length - 1] as Consult
@@ -12443,15 +12939,23 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
   const handleable = !busy && !isTask && allFindings.some(f => f.state === 'open') && rounds.some(c => c.status === 'done')
   return (
     <Box flexDirection="column" gap={1}>
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
-        <Button key="back" plain dimColor {...(telling || handleable ? {} : { autoFocus: true as const })} label={isTask ? '‹ Tasks' : '‹ Conversations'} onPress={() => void setView($, { thread: '', tell: '' })} />
+      {half ? (
         <Text dimColor>
-          {head.thread} · {codexName(last.model)} · {last.effort}
+          {nameOf(head)} · {head.thread} · {codexName(last.model)} · {last.effort}
         </Text>
-      </Box>
-      <Text bold wrap="wrap">
-        {head.title}
-      </Text>
+      ) : (
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          <Button key="back" plain dimColor {...(telling || handleable ? {} : { autoFocus: true as const })} label={isTask ? '‹ Tasks' : '‹ Conversations'} onPress={() => void setView($, { thread: '', tell: '' })} />
+          <Text dimColor>
+            {head.thread} · {codexName(last.model)} · {last.effort}
+          </Text>
+        </Box>
+      )}
+      {!half && (
+        <Text bold wrap="wrap">
+          {head.title}
+        </Text>
+      )}
       {MoveTag(el, moveOf(list, thread), Math.max(20, (columns ?? 60) - 14))}
       {Timeline(el, list, thread, 5, surface === 'terminal' ? undefined : Math.max(280, Math.floor((columns ?? 46) * PX_PER_CELL)))}
       {loop && (
@@ -12474,7 +12978,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       {running && (
         <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
           <Text color={running.stalled ? WARN : CODEX}>● {running.stalled ? "Codex isn't answering" : running.checkIn?.alive ? 'Codex is still thinking (checked in)' : STATUS_TEXT[running.status]}</Text>
-          <Button key="detail-stop" label="■ Stop Codex" onPress={() => void stopConsult($, running.id)} />
+          <Button key="detail-stop" label={`■ Stop ${nameOf(running)}`} onPress={() => void stopConsult($, running.id)} />
         </Box>
       )}
       {StageView(el, surface, threadStage(list, last, at), columns, `Claude and Codex: ${STATUS_TEXT[last.status]}`, 1.5, `pane:${thread}:${last.id}`)}
@@ -12514,7 +13018,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                   key={`brief-${c.id}`}
                   plain
                   dimColor
-                  label={v.showBrief === c.id ? '▾ Hide the background' : c.plan ? '▸ Show the plan and background' : c.evidence ? '▸ Show the output and background' : '▸ Show the background Codex got'}
+                  label={v.showBrief === c.id ? '▾ Hide the background' : c.plan ? '▸ Show the plan and background' : c.evidence ? '▸ Show the output and background' : `▸ Show the background ${nameOf(c)} got`}
                   onPress={toggle('showBrief', c.id)}
                 />
               ),
@@ -12536,7 +13040,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                   key={`activity-${c.id}`}
                   plain
                   dimColor
-                  label={v.showActivity === c.id ? '▾ Hide what Codex did' : `▸ What Codex did (${c.steps.length})`}
+                  label={v.showActivity === c.id ? `▾ Hide what ${nameOf(c)} did` : `▸ What ${nameOf(c)} did (${c.steps.length})`}
                   onPress={toggle('showActivity', c.id)}
                 />
               )}
@@ -12589,7 +13093,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                     open: opened.includes(`${thread}:${f.id}`),
                     actions: (
                       <Box key={`actions-${f.id}`} flexDirection="row" gap={2} flexWrap="wrap">
-                        {f.state === 'open' && <Button key={`codex-fix-${f.id}`} label="⬡ Codex: fix it" onPress={() => void askFix($, c.thread, f.id)} />}
+                        {f.state === 'open' && <Button key={`codex-fix-${f.id}`} label={`⬡ ${nameOf(c)}: fix it`} onPress={() => void askFix($, c.thread, f.id)} />}
                         {f.state === 'open' && (
                           <Button
                             key={`fix-${f.id}`}
@@ -12616,7 +13120,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                             key={`why-${f.id}`}
                             plain
                             dimColor
-                            label="Ask Codex why"
+                            label={`Ask ${nameOf(c)} why`}
                             onPress={() => void askReply($, c.thread, `About ${f.id} (${f.title}): show the exact code path that goes wrong, how likely it is in practice, and how sure you are.`)}
                           />
                         )}
@@ -13024,8 +13528,8 @@ async function drawPane($: Engine, e: any) {
   const at = Date.now()
   const columns = e.props.bodyColumns as number | undefined
 
-  const talkThreads = [...new Set(list.filter(c => c.kind !== 'task').map(c => c.thread))]
-  const taskThreads = [...new Set(list.filter(c => c.kind === 'task').map(c => c.thread))]
+  const talkThreads = [...new Set(list.filter(c => c.kind !== 'task' && !isSecondHalf(list, c.thread)).map(c => c.thread))]
+  const taskThreads = [...new Set(list.filter(c => c.kind === 'task' && !isSecondHalf(list, c.thread)).map(c => c.thread))]
   // Every chat's, or this chat's alone, once there are others.
   const fromHere = (t: string) => threadOf(list, t)[0]?.chat === thisChat()
   // Without a chat of its own (an older session), everything is this chat's.
@@ -13048,9 +13552,10 @@ async function drawPane($: Engine, e: any) {
 
   // An open conversation or task fills the pane, unless something is being started.
   if (!pending && v.thread && v.tab !== 'images' && threadOf(list, v.thread).length) {
-    const council = councilState(list, v.thread)
-    const shots = council ? await councilShotRows($, el, e.surface, council) : await ShotsRow($, el, e.surface, threadOf(list, v.thread)[0])
-    return ConversationDetail($, el, e.surface, columns, list, v.thread, v, at, shots)
+    const open = shownThread(list, v.thread)
+    const council = councilState(list, open)
+    const shots = council ? await councilShotRows($, el, e.surface, council) : await ShotsRow($, el, e.surface, threadOf(list, open)[0])
+    return ConversationDetail($, el, e.surface, columns, list, open, v, at, shots)
   }
   if (!pending && v.tab === 'images' && (v.image || v.viewing)) {
     return PicturesTab($, el, e.surface, columns, pics, v, at, p)
@@ -13064,7 +13569,7 @@ async function drawPane($: Engine, e: any) {
   let body: unknown
   if (pending) {
     // Starting something (a fix too) comes first, whichever tab is open.
-    body = StartPanel($, el, list, pending, v, p, u)
+    body = StartPanel($, el, list, pending, v, p, u, await read($, gemini), await read($, info))
   } else if (v.tab === 'tasks' && v.start !== 'menu') {
     // A job's parts show on its board, not one by one in the list; while filtering or searching, as rows.
     const filtering = Boolean(v.show || (v.query ?? '').trim())
@@ -13074,7 +13579,7 @@ async function drawPane($: Engine, e: any) {
     body = (
       <Box flexDirection="column" gap={1}>
         {ListBar($, el, list, { label: 'New task', all: taskThreads, here: tasksHere, mixed }, v)}
-        {!scoped(taskThreads).length && EmptyHere($, el, { noun: 'tasks', all: taskThreads.length, mixed, hint: 'No tasks yet. Codex builds in its own copy of the repo; Claude checks each version and applies it.', starts: ['pair', 'together', 'task'] })}
+        {!scoped(taskThreads).length && EmptyHere($, el, { noun: 'tasks', all: taskThreads.length, mixed, hint: `No tasks yet. ${whoName(whoStarts('task', p))} ${whoStarts('task', p) === 'both' ? 'build' : 'builds'} in ${whoStarts('task', p) === 'both' ? 'their own copies' : 'its own copy'} of the repo; Claude checks each version and applies it.`, starts: ['pair', 'together', 'task'], p })}
         {filtering && !rows.length && <Text dimColor>Nothing matches.</Text>}
         {jobsShown.length > 0 && Label(el, 'Working together', 'label-jobs')}
         {jobsShown.map(id => JobBoard($, el, e.surface, list, id, v, columns, at))}
@@ -13086,12 +13591,12 @@ async function drawPane($: Engine, e: any) {
   } else if (v.tab === 'images') {
     body = await PicturesTab($, el, e.surface, columns, pics, v, at, p)
   } else if (v.start === 'menu') {
-    body = StartMenu($, el, v.tab === 'tasks' ? [BUILD_STARTS] : TALK_STARTS, v)
+    body = StartMenu($, el, v.tab === 'tasks' ? [BUILD_STARTS] : TALK_STARTS, v, p)
   } else {
     body = (
       <Box flexDirection="column" gap={1}>
         {ListBar($, el, list, { label: 'New', all: talkThreads, here: talkHere, mixed }, v)}
-        {!scoped(talkThreads).length && EmptyHere($, el, { noun: 'conversations', all: talkThreads.length, mixed, hint: 'No conversations yet. Start one here, or ask Claude for Codex’s opinion in the chat.', starts: ['changes', 'question', 'joint'] })}
+        {!scoped(talkThreads).length && EmptyHere($, el, { noun: 'conversations', all: talkThreads.length, mixed, hint: `No conversations yet. Start one here, or ask Claude for ${whoStarts('question', p) === 'both' ? 'Codex’s and Gemini’s opinions' : `${whoName(whoStarts('question', p))}’s opinion`} in the chat.`, starts: ['changes', 'question', 'joint'], p })}
         {scoped(talkThreads).length > 0 && !scoped(talkThreads).some(t => shownBy(list, t, v)) && <Text dimColor>Nothing matches.</Text>}
         {ThreadList($, el, e.surface, list, scoped(talkThreads).filter(t => shownBy(list, t, v)), v, columns, at) as any}
       </Box>
@@ -13224,18 +13729,27 @@ async function userPlanReview($: Engine, source: string) {
     return
   }
   const p = await read($, prefs)
-  const { consult, prompt } = await startFirst($, {
+  const who = partnersFor(p, 'plan')
+  try {
+    for (const partner of who) await readyFor($, partner)
+  } catch (err) {
+    $.ui.toast(message(err))
+    return
+  }
+  const start: Start = {
     kind: 'plan',
     from: 'user',
     title: planTitle(text, 'Plan or brief review'),
     request: 'Review this plan or brief before it is built: will it work in this codebase, what does it miss, what does it risk, and is there a simpler way?',
     plan: text,
     files: [],
-    ...picksFor(p, partnersFor(p, 'plan')[0] as Partner),
+    ...picksFor(p, who[0] as Partner),
     background: true,
     planFile: file,
-  })
+  }
+  const { consult, prompt } = await startFirst($, start)
   launch($, consult.id, prompt)
+  if (who[1]) await twinOf($, consult, start, who[1])
   await setView($, { tab: 'talk', thread: consult.thread, showActivity: '', showBrief: '' })
 }
 
@@ -14206,23 +14720,51 @@ export const register: Register = (on, options) => {
       if (!(await $.fs.exists(pic))) return { deny: `Picture not found: ${pic}` }
     }
     if (action === 'next') {
+      const fixedAll = (Array.isArray(a.fixed) ? a.fixed : []).map(String)
+      const declinedAll = (Array.isArray(a.declined) ? a.declined : []).map(d => ({ id: String(d?.finding ?? ''), reason: String(d?.reason ?? '') }))
+      // A council of three moves on as one: each council takes its own partner's findings (F for Codex's,
+      // G for Gemini's) and Claude's own (C); a council that has passed already sits no more rounds.
+      const list0 = await all($)
+      const first = shownThread(list0, id)
+      const pair = [first, ...(threadOf(list0, first)[0]?.twin && trioOf(list0, councilState(list0, first) as CouncilState) ? [threadOf(list0, first)[0]?.twin as string] : [])]
+      const sitting2 = pair.filter(t => {
+        const st = councilState(list0, t)
+        return st && st.phase !== 'passed' && st.phase !== 'ended'
+      })
+      const mineOf = (t: string) => {
+        const letter = partnerOf(threadOf(list0, t)[0]) === 'gemini' && pair.length > 1 ? 'G' : 'F'
+        const ours = (x: string) => {
+          const u = x.trim().toUpperCase()
+          return u.startsWith('C') || u.startsWith(letter)
+        }
+        return { fixed: fixedAll.filter(ours), declined: declinedAll.filter(d => ours(d.id)) }
+      }
+      const lines: string[] = []
       try {
-        const started = await nextCouncilRound($, id, {
-          fixed: (Array.isArray(a.fixed) ? a.fixed : []).map(String),
-          declined: (Array.isArray(a.declined) ? a.declined : []).map(d => ({ id: String(d?.finding ?? ''), reason: String(d?.reason ?? '') })),
-          changes: a.changes,
-          checks: a.checks,
-          images: pictures,
-          goAhead: a.go_ahead === true,
-          from: 'claude',
-          toolUseId: e.tool_use_id,
-          background: true,
-        })
-        launch($, started.consult.id, started.prompt)
-        const s = councilState(await all($), id) as CouncilState
-        return { result: `Round ${s.n} of ${s.max} of council ${id} has started: Codex is scoring the work again, with its context, and the user watches the scoreboard. ${seatWords(id, s.target, s.last)}` }
+        for (const t of sitting2.length ? sitting2 : [id]) {
+          const own = mineOf(t)
+          const started = await nextCouncilRound($, t, {
+            fixed: own.fixed,
+            declined: own.declined,
+            changes: a.changes,
+            checks: a.checks,
+            images: pictures,
+            goAhead: a.go_ahead === true,
+            from: 'claude',
+            toolUseId: e.tool_use_id,
+            background: true,
+          })
+          launch($, started.consult.id, started.prompt)
+          const s = councilState(await all($), t) as CouncilState
+          lines.push(voice(s.head, `Round ${s.n} of ${s.max} of council ${t} has started: Codex is scoring the work again, with its context.`))
+        }
+        const s = councilState(await all($), first) as CouncilState
+        const both = sitting2.length > 1
+        return {
+          result: `${lines.join(' ')}${both ? ' Both partners score it again, each in its own council, and the user watches one scoreboard of three.' : ' The user watches the scoreboard.'} ${seatWords(first, s.target, s.last)}`,
+        }
       } catch (err) {
-        return { deny: message(err) }
+        return { deny: [...lines, message(err)].join(' ') }
       }
     }
     // Start: what it looks at, the bar and the rounds, then Codex's first round; Claude takes its seat meanwhile.

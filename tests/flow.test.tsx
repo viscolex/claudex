@@ -2477,7 +2477,7 @@ test('the pane convenes a council: the bar and the rounds picked there reach Cla
   await pane.press({ key: 'confirm-go' })
   expect(w.told.at(-1)).toContain('Convene a council on my uncommitted changes')
   expect(w.told.at(-1)).toContain('until both reach 8.5, up to 3 rounds')
-  expect(w.told.at(-1)).toContain('action "start", target: 8.5, rounds: 3, scope: "uncommitted"')
+  expect(w.told.at(-1)).toContain('action "start", partner: "codex", target: 8.5, rounds: 3, scope: "uncommitted"')
   expect(w.spawns.length).toBe(0)
   await pane.unmount()
 })
@@ -2646,7 +2646,7 @@ test('the pane convenes a council on a page: its address goes to Claude with the
   await pane.input({ key: 'confirm-input-council-page', text: 'http://localhost:3000/pricing Plans easy to compare on a phone.' })
   expect(w.told.at(-1)).toContain('Convene a council on how http://localhost:3000/pricing looks and works')
   expect(w.told.at(-1)).toContain('What it set out to do: Plans easy to compare on a phone.')
-  expect(w.told.at(-1)).toContain('action "start", url: "http://localhost:3000/pricing", target: 9, rounds: 5')
+  expect(w.told.at(-1)).toContain('action "start", partner: "codex", url: "http://localhost:3000/pricing", target: 9, rounds: 5')
   expect(w.spawns.length).toBe(0)
   await pane.unmount()
 })
@@ -2903,4 +2903,87 @@ test('a council of three: two councils side by side, Claude scores once into bot
   // Ending one ends both.
   await $.tool.call({ tool: COUNCIL, action: 'end', council: codexId, reason: 'Enough for today.' } as never)
   expect(said(await $.tool.call({ tool: COUNCIL, action: 'score', council: geminiId, score: 9 } as never))).toContain('has ended')
+})
+
+test('the New panel picks who, model and effort: saved for next time, and a review with both starts as one pair', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  w.gates.review?.open()
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.press({ key: 'new-New' })
+  await pane.press({ key: 'start-pick-changes' })
+  // Who, offered once Antigravity is there; both, then each partner's own model and effort.
+  expect(await pane.find({ key: 'confirm-who' })).toBeDefined()
+  expect(await pane.find({ key: 'confirm-model-gemini' })).toBeUndefined()
+  await pane.select({ key: 'confirm-who', value: 'both' })
+  expect(await pane.find({ type: 'Text', text: /Codex and Gemini each review it, side by side/ })).toBeDefined()
+  await pane.select({ key: 'confirm-model-gemini', value: 'gemini-4-argon' })
+  await pane.select({ key: 'confirm-effort-gemini', value: 'low' })
+  await pane.select({ key: 'confirm-effort-codex', value: 'medium' })
+  expect(await pane.find({ type: 'Text', text: /your Codex and Gemini quotas/ })).toBeDefined()
+  await pane.press({ key: 'confirm-go' })
+  for (let i = 0; i < 8 && w.spawns.filter(a => /appserver\.mjs|antigravity\.mjs/.test(a.join(' '))).length < 2; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const gem = w.spawns.find(a => a.join(' ').includes('antigravity.mjs'))?.join(' ') ?? ''
+  expect(gem).toContain('-Model gemini-4-argon')
+  expect(gem).toContain('-Effort low')
+  expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs'))).toBe(true)
+  // One row for the pair in the list: the second half shows on the first's.
+  // The pair's own page first: the three on one stage, then one side at a time.
+  expect(String((await pane.find({ key: 'pair-side-codex' }))?.props?.label)).toMatch(/^Codex's side/)
+  await pane.press({ key: 'pair-side-gemini' })
+  expect(await pane.find({ type: 'Text', text: /^Gemini · / })).toBeDefined()
+  await pane.press({ key: 'back' })
+  const rows = (await pane.findAll({})).filter(x => String(x.key).startsWith('thread-open-'))
+  expect(rows.length).toBe(1)
+  await pane.unmount()
+
+  // The picks stand: the next review from Claude goes to both, each with its own picks.
+  const next = said(await $.tool.call({ tool: ASK, request: 'Review it again.' } as never))
+  expect(next).toContain('Codex (GPT-6.1-Sol, medium)')
+  expect(next).toContain('Gemini (Gemini 4 Argon, low)')
+
+  // A council from the pane, with both: a council of three, and Claude is told so.
+  const again = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await again.press({ key: 'new-New' })
+  expect(String((await again.find({ key: 'start-pick-council' }))?.props?.label)).toBe('Convene a council of three')
+  await again.press({ key: 'start-pick-council' })
+  expect(await again.find({ type: 'Text', text: 'all three seats must reach it' })).toBeDefined()
+  await again.press({ key: 'confirm-go' })
+  expect(w.told.at(-1)).toContain('you, Codex and Gemini each score it out of 10 until all three reach')
+  expect(w.told.at(-1)).toContain('partner: "both"')
+  await again.unmount()
+})
+
+test('a fix goes to the partner that found it, whatever the pick, and its buttons name that partner', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  w.gates.review?.open()
+  const asked = said(await $.tool.call({ tool: ASK, request: 'Review the cache change.', title: 'Cache change', partner: 'gemini' } as never))
+  const id = asked.match(/conversation (\w{4})/)?.[1] as string
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('answered conversation')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  // The person's pick is Codex; the finding is Gemini's.
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.press({ key: `thread-open-${id}` })
+  await pane.press({ key: `fold-${id}:F1` })
+  expect(String((await pane.find({ key: 'codex-fix-F1' }))?.props?.label)).toBe('⬡ Gemini: fix it')
+  expect(String((await pane.find({ key: 'why-F1' }))?.props?.label)).toBe('Ask Gemini why')
+  await pane.press({ key: 'codex-fix-F1' })
+  // No pick of who for a fix: the conversation's partner fixes it, named so.
+  expect(await pane.find({ key: 'confirm-who' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: 'Let Gemini fix this finding' })).toBeDefined()
+  expect(String((await pane.find({ key: 'confirm-go' }))?.props?.label)).toBe('Hand it to Gemini')
+  await pane.press({ key: 'confirm-cancel' })
+  // The menu names the person's pick, Codex.
+  await pane.press({ key: 'back' })
+  await pane.press({ key: 'new-New' })
+  expect(String((await pane.find({ key: 'start-pick-question' }))?.props?.label)).toBe('Ask Codex a question about the code')
+  await pane.unmount()
 })

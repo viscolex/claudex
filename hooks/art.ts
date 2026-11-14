@@ -7,8 +7,8 @@
 
 export const CLAUDE = '#D97757'
 export const CODEX = '#8B93F8'
-/** Gemini's colour: a clear blue, apart from Codex's violet and the teal of building. */
-export const GEMINI = '#4C9DFF'
+/** Gemini's colour: a clear sky blue, apart from Codex's violet and the teal of building. */
+export const GEMINI = '#38B6F5'
 export const GOOD = '#3fb950'
 export const WARN = '#d4a72c'
 /** Tasks: Codex writing code in its own copy of the repo, apart from Codex talking (its blue). */

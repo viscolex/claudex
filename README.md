@@ -11,7 +11,7 @@ Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, 
 [![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.169-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
-[![Gemini](https://img.shields.io/badge/Gemini-through_Antigravity-4C9DFF?style=flat-square)](#gemini-too)
+[![Gemini](https://img.shields.io/badge/Gemini-through_Antigravity-38B6F5?style=flat-square)](#gemini-too)
 [![license](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![platforms](https://img.shields.io/badge/platform-macOS_%7C_Windows-555?style=flat-square)](#requirements)
 [![node](https://img.shields.io/badge/node-%E2%89%A520-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
@@ -26,8 +26,8 @@ Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, 
 
 > [!NOTE]
 > Claudex is an unofficial community mod. It isn't made by, endorsed by, or affiliated with
-> Anthropic or OpenAI. "Claude" and "Clawd" belong to Anthropic; "Codex" and "ChatGPT" belong
-> to OpenAI.
+> Anthropic, OpenAI or Google. "Claude" and "Clawd" belong to Anthropic; "Codex" and "ChatGPT"
+> belong to OpenAI; "Gemini" and "Antigravity" belong to Google.
 
 ## What it does
 
@@ -41,12 +41,14 @@ stage above the prompt.
 
 ### ✨ Gemini, too
 Say **"ask Gemini"**, **"have both review it"** or **"GPT and Gemini, build it side by side"**.
-Gemini (Google's, on your own Google plan) runs through the **Antigravity app's own agent**, and
-works everywhere Codex does: reviews, questions, plans, tasks in their own worktree, councils,
-notes and side questions mid-run. With **both**, each reviews on its own and you get two answers to
-weigh; a joint review becomes three looks; each builds its own version of a task and Claude keeps
-the better one; and a council seats all three. Pick who works by default, and Gemini's model, in
-the pane (Gemini 4 Hydrogen, high, to start). Gemini has a companion of its own on the stage: Gem.
+Gemini (Google's, on your own Google plan) runs through **Antigravity's own agent**, which Claudex
+starts by itself: sign in to Antigravity once, and its window never needs to be open. Gemini works
+everywhere Codex does: reviews, questions, plans, tasks in their own worktree, councils, notes and
+side questions mid-run. With **both**, all three share the stage: one card, one row and one page for
+a pair (each side's answer a tap away), a joint review of three looks, a task each builds in its
+own worktree (Claude keeps the better), and one board for a council of three. Pick who works, and
+each one's model and effort, right in the New panel; your picks are saved (Gemini 4 Hydrogen, high,
+to start). Gemini has a companion of its own on the stage: Gem.
 
 </td>
 </tr>
@@ -301,8 +303,10 @@ Let Codex and Gemini each build the retry logic, then keep the better version.
 Council this with both of them until all three of you give it 9/10.
 ```
 
-Claude picks who by your words; without a word for it, your default partner from the pane does
-the work. Gemini needs the Antigravity app open.
+Claude picks who by your words; without a word for it, your pick from the pane does the work. In
+the pane's New panel, **Who** offers Codex, Gemini or both, with each one's model and effort, and
+remembers them. Gemini needs the Antigravity app installed and signed in once; it doesn't need to
+be open.
 </details>
 
 <details>
@@ -392,7 +396,7 @@ Stop Codex.
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
 | **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.169 |
-| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in with your Google account and open while Gemini works. Claudex 3.0 is checked with Antigravity's agent 2.32 |
+| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity's agent 2.32 |
 | **Node.js** | 20 or newer |
 | **git** | Any recent version |
 
@@ -492,12 +496,14 @@ Codex version gives one yet; then nothing is shown.
 <details>
 <summary><b>How does Gemini work with Claudex?</b></summary>
 
-Through the Antigravity app you already use: Claudex talks to Antigravity's own agent on your
+Through the Antigravity app you already have: Claudex talks to Antigravity's own agent on your
 computer (the one its window drives), so Gemini runs on your Google plan with the models
-Antigravity offers you. Keep Antigravity open while Gemini works; if it's closed, Claudex says so
-and starts nothing. Reviews run in Antigravity's research-only mode and sandbox, and tasks in a
-worktree of their own, so nothing reaches your files until Claude applies it, as with Codex.
-Gemini's conversations also show in Antigravity's own history, titled "Claudex: …".
+Antigravity offers you. When the window is open, Claudex uses its agent; when it's closed, Claudex
+starts the same agent by itself, without a window, and stops it again when Gemini is done. That
+uses the sign-in Antigravity saved, so sign in to the app once; if you never have, or Antigravity
+isn't installed, Claudex says so and starts nothing. Reviews run in Antigravity's research-only
+mode and sandbox, and tasks in a worktree of their own, so nothing reaches your files until Claude
+applies it, as with Codex. Gemini's conversations are kept by Antigravity, titled "Claudex: …".
 
 A side question to a running Gemini round is answered by the same model from a snapshot of
 Gemini's work so far, because Antigravity can't copy a conversation mid-turn; Codex answers its

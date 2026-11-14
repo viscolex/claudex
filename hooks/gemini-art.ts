@@ -7,9 +7,9 @@ import type { Sprite } from './art'
 
 const W = 64
 const H = 64
-const LIGHT = '#8EC4FF'
-const MID = '#4C9DFF'
-const DEEP = '#2C6FE0'
+const LIGHT = '#9BDDFF'
+const MID = '#38B6F5'
+const DEEP = '#1B7FC8'
 const INK = '#0E1B33'
 
 type Face = {

@@ -28,7 +28,9 @@ import {
   fit,
   liveClock,
   settle,
+  GEMINI,
 } from './art'
+import { geminiAvatar } from './gemini-art'
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -765,6 +767,8 @@ export type PaneHero = {
   permit?: boolean
   /** A poke: who was poked, and what they trade. */
   banter?: Banter
+  /** Gemini, when it is ready: Gem beside Codex, and what it says when poked. */
+  gem?: { sprite?: Sprite; says?: string; live?: boolean }
 }
 
 export const PANE_HERO_HEIGHT = 196
@@ -822,10 +826,19 @@ export function paneHeroSvg(h: PaneHero, width_: number) {
     floor,
     id,
   )
+  // Gem beside Codex, a step in from it, when Gemini is ready.
+  let gem = ''
+  if (h.gem) {
+    const gx = W - 10 - 36 - 70
+    const fig = h.gem.sprite ? codexSprite(h.gem.sprite, gx, floor - 50 * 0.46, 50) : geminiAvatar(gx, floor - 17, 14)
+    const bob = h.gem.live ? `<animateTransform attributeName="transform" type="translate" values="0 0;0 -2.5;0 0" dur="1.3s" repeatCount="indefinite"/>` : ''
+    gem = `<ellipse cx="${gx}" cy="${floor + 1}" rx="18" ry="3" fill="#000" opacity=".5"/><g>${bob}${fig}</g>`
+    if (h.gem.says) gem += bubble(h.gem.says, gx - 34, floor - 38, { side: 'left', tint: GEMINI, begin: 0.2, room: (W - 60) / 2, id: `${id}-gem` })
+  }
   const drawn = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${SANS}">
 <defs>${g.defs}</defs>
 ${g.body}
-<g clip-path="url(#${id}-card)">${scene}</g>
+<g clip-path="url(#${id}-card)">${scene}${gem}</g>
 ${mark}
 ${right}
 ${title}
