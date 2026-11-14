@@ -46,9 +46,10 @@ starts by itself: sign in to Antigravity once, and its window never needs to be 
 everywhere Codex does: reviews, questions, plans, tasks in their own worktree, councils, notes and
 side questions mid-run. With **both**, all three share the stage: one card, one row and one page for
 a pair (each side's answer a tap away), a joint review of three looks, a task each builds in its
-own worktree (Claude keeps the better), and one board for a council of three. Pick who works, and
-each one's model and effort, right in the New panel; your picks are saved (Gemini 4 Hydrogen, high,
-to start). Gemini has a companion of its own on the stage: Gem.
+own worktree (Claude keeps the better), and one board for a council of three. Both, where it fits,
+is the default once Gemini is ready; pick who works, and each one's model and effort, right in the
+New panel, and your picks are saved (Gemini 4 Hydrogen, high, to start). Gemini has a companion of
+its own on the stage: Gem.
 
 </td>
 </tr>
@@ -303,9 +304,11 @@ Let Codex and Gemini each build the retry logic, then keep the better version.
 Council this with both of them until all three of you give it 9/10.
 ```
 
-Claude picks who by your words; without a word for it, your pick from the pane does the work. In
-the pane's New panel, **Who** offers Codex, Gemini or both, with each one's model and effort, and
-remembers them. Gemini needs the Antigravity app installed and signed in once; it doesn't need to
+Claude picks who by your words; without a word for it, your pick in the pane does the work. Until
+you pick, that's **both, where it fits** while Gemini is ready: reviews, questions and plans go to
+both side by side, tasks and councils take both when you name both, and a loop takes Codex. The
+pane's New panel and Usage & settings offer **Who** (Codex, Gemini or both) and each one's model
+and effort, and remember them. Gemini needs the Antigravity app installed and signed in once; it doesn't need to
 be open.
 </details>
 

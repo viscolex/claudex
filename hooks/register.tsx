@@ -79,7 +79,7 @@ import {
   verdictColour,
   WARN,
 } from './art'
-import { type Bead, type JourneyStep, type Motion, type RowChip, JOURNEY_HEIGHT, MINI_STAGE, PANE_HERO_HEIGHT, duetCardSvg, duetHeroSvg, jobStripSvg, journeySvg, miniStageSvg, moving, rowChipSvg, usageCardSvg, duetResultSvg, duetRowSvg, paneHeroSvg, wordmarkSvg } from './duet'
+import { type Bead, type JourneyStep, type Motion, type RowChip, JOURNEY_HEIGHT, MINI_STAGE, MINI_TRIO, PANE_HERO_HEIGHT, duetCardSvg, duetHeroSvg, jobStripSvg, journeySvg, miniStageSvg, moving, rowChipSvg, usageCardSvg, duetResultSvg, duetRowSvg, paneHeroSvg, wordmarkSvg } from './duet'
 import { geminiMascot } from './gemini-art'
 import { TRIO_HEIGHT, trioRowSvg, trioSvg, type TrioSide, type TrioStage } from './trio'
 import { COUNCIL_HEIGHT, type CouncilBoard, type CouncilSeatView, councilBoardSvg, councilChipSvg, scoreText } from './council'
@@ -456,7 +456,19 @@ export async function probeGemini($: Engine, force = false): Promise<GeminiInfo>
     g = { running: false, models: now?.models ?? [], usage: now?.usage, error: message(err), at: Date.now() }
   }
   await update($, gemini, () => g)
+  geminiOn = Boolean(g.running && g.signedIn && !g.error)
   return g
+}
+
+/** Gemini ready, as last asked: the default pick is both while it is, Codex while it is not. */
+let geminiOn = false
+
+/**
+ * Who works when nobody names a partner: the person's pick, or, never picked, both where it fits while Gemini
+ * is ready (installed and signed in once) and Codex while it is not.
+ */
+export function pickOf(p: Prefs): 'codex' | 'gemini' | 'both' {
+  return p.partner ?? (geminiOn ? 'both' : 'codex')
 }
 
 /** Gemini can run: the Antigravity app is running and signed in. Else why not, in words to act on. */
@@ -476,18 +488,19 @@ export async function readyFor($: Engine, partner: Partner) {
 
 /** Who the pane's own starts go to: the person's default partner; both, where it fits and they chose both. */
 export function partnersFor(p: Prefs, _kind?: Kind): Partner[] {
-  if (p.partner === 'both') return ['codex', 'gemini']
-  return [p.partner === 'gemini' ? 'gemini' : 'codex']
+  const pick = pickOf(p)
+  return pick === 'both' ? ['codex', 'gemini'] : [pick]
 }
 
 /** The person's pick as Claude is told it: who, in the tool's own words. */
 function partnerWords(p: Prefs) {
-  return p.partner === 'both' ? 'both' : p.partner === 'gemini' ? 'gemini' : 'codex'
+  return pickOf(p)
 }
 
 /** Who, in a sentence for Claude: you and Codex, you and Gemini, or the three of you. */
 function withWhom(p: Prefs) {
-  return p.partner === 'both' ? 'you, Codex and Gemini' : p.partner === 'gemini' ? 'you and Gemini' : 'you and Codex'
+  const pick = pickOf(p)
+  return pick === 'both' ? 'you, Codex and Gemini' : pick === 'gemini' ? 'you and Gemini' : 'you and Codex'
 }
 
 /** A warning when a usage window is at 90% or more. */
@@ -10203,6 +10216,9 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   const u = await read($, usage)
   const vv = await read($, view)
   const p = await read($, prefs)
+  // Gemini ready (Antigravity installed and signed in): Gem joins them on the band.
+  const gem = await read($, gemini)
+  const gemReady = Boolean(gem?.running && gem.signedIn)
   motionNow = p.motion ?? 'calm'
   const seenAt = vv.seenAt ?? 0
   const dismissed = vv.dismissed ?? []
@@ -10601,7 +10617,14 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         <Box key="band-idle" flexDirection="row" gap={1} alignItems="center" paddingLeft={1}>
           {/* The pair, small: idle, they toss a note now and then (a new scene every few minutes, so it plays again). */}
           <Box flexShrink={0}>
-            {scenePicture(el, miniStageSvg({ state: needYou.length ? 'you' : otherWork ? 'working' : 'idle', codexSprite: mascot?.idle }), `band-pair:${needYou.length ? 'you' : 'idle'}`, 'Claude and Codex', MINI_STAGE.width, scenes)}
+            {scenePicture(
+              el,
+              miniStageSvg({ state: needYou.length ? 'you' : otherWork ? 'working' : 'idle', codexSprite: mascot?.idle, ...(gemReady ? { gem: geminiMascot().idle ?? true } : {}) }),
+              `band-pair:${needYou.length ? 'you' : 'idle'}${gemReady ? ':gem' : ''}`,
+              gemReady ? 'Claude, Codex and Gemini' : 'Claude and Codex',
+              (gemReady ? MINI_TRIO : MINI_STAGE).width,
+              scenes,
+            )}
           </Box>
           <Box flexShrink={0}>
             <Svg source={wordmarkSvg(15)} alt="Claudex" width={svgSize(wordmarkSvg(15))?.width ?? 64} height={svgSize(wordmarkSvg(15))?.height ?? 20} />
@@ -10623,7 +10646,8 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   } else {
     // One line each: the terminal always; the desktop when the band is folded (▾ opens it again).
     const quota = top ? `${windowName(top.minutes)} ${top.percent < 10 ? top.percent.toFixed(1).replace(/\.0$/, '') : Math.round(top.percent)}%` : ''
-    const busy = talks.length + pictures.length
+    const gemBusy = talks.filter(c => partnerOf(c) === 'gemini').length
+    const busy = talks.length - gemBusy + pictures.length
     const desktop = e.surface !== 'terminal' && Boolean(Svg)
     rows.push(
       <Box key="band-chip" flexDirection="row" gap={1} alignItems="center">
@@ -10632,6 +10656,13 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
           Codex
         </Text>
         <Text dimColor={!busy}>{busy ? `working on ${plural(busy, 'thing')}` : 'idle'}</Text>
+        {(gemReady || gemBusy > 0) && <Text color={GEMINI}>{gemBusy ? spinner(at) : '◆'}</Text>}
+        {(gemReady || gemBusy > 0) && (
+          <Text bold color={GEMINI}>
+            Gemini
+          </Text>
+        )}
+        {(gemReady || gemBusy > 0) && <Text dimColor={!gemBusy}>{gemBusy ? `working on ${plural(gemBusy, 'thing')}` : 'idle'}</Text>}
         {elsewhere.length > 0 && <Text dimColor>· {elsewhere.length} in other chats</Text>}
         {needs}
         {quota && <Text dimColor>· {quota} used</Text>}
@@ -10802,6 +10833,21 @@ const PAIR_WORDS: Record<PairState, string> = { idle: 'idle', working: 'at work'
 /** How long nothing has to happen before Clawd dozes off in the header. */
 const DOZE_MS = 3 * 60 * 60_000
 
+/** What each pick of who works means, said under it. */
+const WHO_HINT: Record<'codex' | 'gemini' | 'both', string> = {
+  codex: 'Claude brings in Codex, unless you or Claude name Gemini.',
+  gemini: 'Claude brings in Gemini, unless you or Claude name Codex.',
+  both: 'Reviews, questions and plans go to both, side by side. Tasks and councils take both when named; a loop or job takes Codex.',
+}
+
+/** Gemini's line under its row: its app, plan and how it runs. */
+function GeminiAbout(el: Elements, gem: GeminiInfo | null) {
+  const { Text } = el
+  if (!gem) return <Text dimColor>not checked yet</Text>
+  if (!gem.running || !gem.signedIn) return GeminiFacts(el, gem)
+  return <Text dimColor>{[gem.version ? `Antigravity ${gem.version}` : 'Antigravity', gem.plan ? `${gem.plan} plan` : '', gem.own ? 'no window needed' : 'through its open window'].filter(Boolean).join(' · ')}</Text>
+}
+
 /** The most-used of Gemini's quotas in Antigravity, in a few words ("5-hour 40% used"), or nothing. */
 function gemLeft(gem: GeminiInfo | null) {
   const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
@@ -10934,80 +10980,123 @@ function Board(
   const agreeRate = triaged.length ? Math.round((triaged.filter(f => f.stance === 'agree').length / triaged.length) * 100) : undefined
   const applied = list.filter(c => c.task?.state === 'applied').length
 
+  const save = (fn: (x: Prefs) => Prefs) => void update($, prefs, fn).then(() => persistPrefs($))
+  const pick = pickOf(p)
+  const gemReady = Boolean(gem?.running && gem.signedIn)
+  const cardWidth = Math.max(280, Math.floor((columns ?? 46) * PX_PER_CELL))
+  // A partner's row: its name, then its model and effort (and Codex its speed), the same shape for each; its facts under it.
+  const partnerRow = (who: Partner, controls: unknown, about: unknown) => (
+    <Box key={`set-${who}`} flexDirection="column">
+      <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+        <Box width={10} flexShrink={0}>
+          <Text bold color={who === 'gemini' ? GEMINI : CODEX}>
+            {who === 'gemini' ? '◆' : '⬡'} {PARTNER_NAME[who]}
+          </Text>
+        </Box>
+        {controls}
+      </Box>
+      <Box paddingLeft={11} flexDirection="row" gap={1} flexWrap="wrap">
+        {about}
+      </Box>
+    </Box>
+  )
+  // Gemini's quota windows, named as Codex's are.
+  const gemWindows = (gem?.usage?.groups ?? [])
+    .filter(g => /gemini/i.test(g.name))
+    .flatMap(g => g.buckets)
+    .filter(b => typeof b.left === 'number')
+    .map(b => ({
+      name: b.id.includes('argon') ? 'Argon weekly' : b.window === '5h' ? '5 hours' : b.window === 'weekly' ? 'Weekly' : b.window,
+      percent: Math.max(0, Math.min(100, (1 - (b.left as number)) * 100)),
+      resets: b.resetsAt ? (b.resetsAt > nowSeconds ? `resets in ${span(b.resetsAt - nowSeconds)}` : 'reset since') : undefined,
+    }))
+
   const details = open ? (
     <Box key="board-details" flexDirection="column" gap={1}>
-      {Select && (
-        <Box flexDirection="row" gap={2} flexWrap="wrap">
-          <Select
-            key="pref-model"
-            label="Model"
-            value={p.model}
-            options={[...new Set([p.model, ...modelIds])].map(m => ({ value: m, label: offered?.find(x => x.id === m)?.name ?? codexName(m) }))}
-            onSelect={(value: string) => void update($, prefs, x => ({ ...x, model: value, ...(offered?.find(m => m.id === value)?.tiers?.some(t => t.id === x.tier) ? {} : { tier: 'default' }) })).then(() => persistPrefs($))}
-          />
-          <Select
-            key="pref-effort"
-            label="Effort"
-            value={p.effort}
-            options={[...new Set([p.effort, ...efforts])].map(x => ({ value: x, label: x }))}
-            onSelect={(value: string) => void update($, prefs, x => ({ ...x, effort: value })).then(() => persistPrefs($))}
-          />
-          <Select
-            key="pref-motion"
-            label="Motion"
-            value={p.motion ?? 'calm'}
-            options={[
-              { value: 'calm', label: 'Calm: a burst on each change' },
-              { value: 'full', label: 'Full: always moving' },
-              { value: 'still', label: 'Still: no motion' },
-            ]}
-            onSelect={(value: string) => void update($, prefs, x => ({ ...x, motion: value as Prefs['motion'] })).then(() => persistPrefs($))}
-          />
-          {tiers.length > 0 && (
+      {Select && geminiPickable(p, gem) && (
+        <Box key="set-who-section" flexDirection="column">
+          {Label(el, 'Who works', 'set-who-label')}
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
             <Select
-              key="pref-tier"
-              label="Speed"
-              value={p.tier && tiers.some(t => t.id === p.tier) ? p.tier : 'default'}
-              options={[{ value: 'default', label: 'Standard' }, ...tiers.map(t => ({ value: t.id, label: t.name.charAt(0).toUpperCase() + t.name.slice(1) }))]}
-              onSelect={(value: string) => void update($, prefs, x => ({ ...x, tier: value })).then(() => persistPrefs($))}
+              key="pref-partner"
+              value={pick}
+              options={[
+                { value: 'codex', label: 'Codex' },
+                { value: 'gemini', label: 'Gemini' },
+                { value: 'both', label: 'Both' },
+              ]}
+              onSelect={(value: string) => save(x => ({ ...x, partner: value as Prefs['partner'] }))}
             />
+            <Box flexShrink={1}>
+              <Text dimColor wrap="wrap">
+                {WHO_HINT[pick]}
+                {p.partner ? '' : ' (the default while Gemini is ready)'}
+              </Text>
+            </Box>
+          </Box>
+        </Box>
+      )}
+      {Select && (
+        <Box key="set-models-section" flexDirection="column" gap={1}>
+          {Label(el, 'Models', 'set-models-label')}
+          {partnerRow(
+            'codex',
+            <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+              <Select
+                key="pref-model"
+                label="Model"
+                value={p.model}
+                options={[...new Set([p.model, ...modelIds])].map(m => ({ value: m, label: offered?.find(x => x.id === m)?.name ?? codexName(m) }))}
+                onSelect={(value: string) => save(x => ({ ...x, model: value, ...(offered?.find(m => m.id === value)?.tiers?.some(t => t.id === x.tier) ? {} : { tier: 'default' }) }))}
+              />
+              <Select key="pref-effort" label="Effort" value={p.effort} options={[...new Set([p.effort, ...efforts])].map(x => ({ value: x, label: x }))} onSelect={(value: string) => save(x => ({ ...x, effort: value }))} />
+              {tiers.length > 0 && (
+                <Select
+                  key="pref-tier"
+                  label="Speed"
+                  value={p.tier && tiers.some(t => t.id === p.tier) ? p.tier : 'default'}
+                  options={[{ value: 'default', label: 'Standard' }, ...tiers.map(t => ({ value: t.id, label: t.name.charAt(0).toUpperCase() + t.name.slice(1) }))]}
+                  onSelect={(value: string) => save(x => ({ ...x, tier: value }))}
+                />
+              )}
+            </Box>,
+            <Text dimColor>{inf?.version ? `Codex ${inf.version}${inf.account?.plan ? ` · ${inf.account.plan} plan` : ''}${inf.account?.workspace ? ` · ${inf.account.workspace}` : ''}` : 'not checked yet'}</Text>,
+          )}
+          {partnerRow(
+            'gemini',
+            gemReady || gemModels.length ? (
+              <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+                <Select
+                  key="pref-gemini-model"
+                  label="Model"
+                  value={gemModel}
+                  options={[...new Set([gemModel, ...gemModels.map(m => m.id)])].map(m => ({ value: m, label: gemModels.find(x => x.id === m)?.name ?? codexName(m) }))}
+                  onSelect={(value: string) =>
+                    save(x => {
+                      const offeredEfforts = gemModels.find(m => m.id === value)?.efforts ?? []
+                      return { ...x, geminiModel: value, ...(offeredEfforts.length && !offeredEfforts.includes(x.geminiEffort ?? '') ? { geminiEffort: offeredEfforts.includes('high') ? 'high' : (offeredEfforts[0] as string) } : {}) }
+                    })
+                  }
+                />
+                <Select
+                  key="pref-gemini-effort"
+                  label="Effort"
+                  value={p.geminiEffort || GEMINI_DEFAULT.effort}
+                  options={[...new Set([p.geminiEffort || GEMINI_DEFAULT.effort, ...gemEfforts])].map(x => ({ value: x, label: x }))}
+                  onSelect={(value: string) => save(x => ({ ...x, geminiEffort: value }))}
+                />
+              </Box>
+            ) : (
+              GeminiFacts(el, gem)
+            ),
+            <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+              {gemReady || gemModels.length ? GeminiAbout(el, gem) : <Text dimColor>through the Antigravity app, on your Google plan</Text>}
+              <Button key="refresh-gemini" plain dimColor label="↻" onPress={() => void probeGemini($, true)} />
+            </Box>,
           )}
         </Box>
       )}
-      {Select && (
-        <Box flexDirection="row" gap={2} flexWrap="wrap">
-          <Select
-            key="pref-partner"
-            label="Who"
-            value={p.partner ?? 'codex'}
-            options={[
-              { value: 'codex', label: 'Codex, unless asked' },
-              { value: 'gemini', label: 'Gemini, unless asked' },
-              { value: 'both', label: 'Both, where it fits' },
-            ]}
-            onSelect={(value: string) => void update($, prefs, x => ({ ...x, partner: value as Prefs['partner'] })).then(() => persistPrefs($))}
-          />
-          <Select
-            key="pref-gemini-model"
-            label="Gemini"
-            value={gemModel}
-            options={[...new Set([gemModel, ...gemModels.map(m => m.id)])].map(m => ({ value: m, label: gemModels.find(x => x.id === m)?.name ?? codexName(m) }))}
-            onSelect={(value: string) =>
-              void update($, prefs, x => {
-                const efforts = gemModels.find(m => m.id === value)?.efforts ?? []
-                return { ...x, geminiModel: value, ...(efforts.length && !efforts.includes(x.geminiEffort ?? '') ? { geminiEffort: efforts.includes('high') ? 'high' : (efforts[0] as string) } : {}) }
-              }).then(() => persistPrefs($))
-            }
-          />
-          <Select
-            key="pref-gemini-effort"
-            label="Effort"
-            value={p.geminiEffort || GEMINI_DEFAULT.effort}
-            options={[...new Set([p.geminiEffort || GEMINI_DEFAULT.effort, ...gemEfforts])].map(x => ({ value: x, label: x }))}
-            onSelect={(value: string) => void update($, prefs, x => ({ ...x, geminiEffort: value })).then(() => persistPrefs($))}
-          />
-        </Box>
-      )}
+      {pictures && Label(el, 'Usage', 'set-usage-label')}
       {pictures && (
         <Svg
           source={gaugePicture(usageCardSvg(
@@ -11017,11 +11106,39 @@ function Board(
               today: `Today: ${plural(todayRuns, 'run')} · ${thousands(todayTokens)} tokens`,
               reading: u ? `read ${ago(Date.parse(u.at))}` : undefined,
             },
-            Math.max(280, Math.floor((columns ?? 46) * PX_PER_CELL)),
+            cardWidth,
           ), `card:${windows.map(w => w.percent).join(',')}`)}
           alt={`Codex usage: ${windows.map(w => `${windowName(w.minutes)} ${percent(w.percent)}%`).join(', ') || 'no reading yet'}`}
-          width={Math.max(280, Math.floor((columns ?? 46) * PX_PER_CELL))}
+          width={cardWidth}
         />
+      )}
+      {pictures && gemWindows.length > 0 && (
+        <Svg
+          source={gaugePicture(
+            usageCardSvg({ title: 'Gemini usage', tint: GEMINI, windows: gemWindows, plan: gem?.plan ?? undefined, reading: gem?.at ? `read ${ago(gem.at)}` : undefined }, cardWidth),
+            `gem-card:${gemWindows.map(w => Math.round(w.percent)).join(',')}`,
+          )}
+          alt={`Gemini usage: ${gemWindows.map(w => `${w.name} ${percent(w.percent)}%`).join(', ')}`}
+          width={cardWidth}
+        />
+      )}
+      {Select && (
+        <Box key="set-look-section" flexDirection="column">
+          {Label(el, 'Look', 'set-look-label')}
+          <Box flexDirection="row" gap={2} flexWrap="wrap">
+            <Select
+              key="pref-motion"
+              label="Motion"
+              value={p.motion ?? 'calm'}
+              options={[
+                { value: 'calm', label: 'Calm: a burst on each change' },
+                { value: 'full', label: 'Full: always moving' },
+                { value: 'still', label: 'Still: no motion' },
+              ]}
+              onSelect={(value: string) => save(x => ({ ...x, motion: value as Prefs['motion'] }))}
+            />
+          </Box>
+        </Box>
       )}
       <Box flexDirection="column">
         {!pictures && windows.map(w =>
@@ -11101,14 +11218,7 @@ function Board(
             </Box>,
           )}
         {applied > 0 && fact('Tasks', `${applied} applied`)}
-        {inf?.version && fact('Codex', `${inf.version}${inf.account?.plan ? ` · ${inf.account.plan} plan` : ''}${inf.account?.workspace ? ` · ${inf.account.workspace}` : ''}`)}
-        {fact(
-          'Gemini',
-          <Box flexDirection="row" gap={1} flexWrap="wrap">
-            {GeminiFacts(el, gem)}
-            <Button key="refresh-gemini" plain dimColor label="↻" onPress={() => void probeGemini($, true)} />
-          </Box>,
-        )}
+        {!pictures && gemWindows.length > 0 && fact('Gemini', GeminiFacts(el, gem), 'gemini-usage')}
         {fact(
           'Reading',
           <Box flexDirection="row" gap={1}>
@@ -11361,15 +11471,29 @@ function WhoRows($: Engine, el: Elements, row: (label: string, value: unknown) =
           <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
             <Select
               key="confirm-who"
-              value={p.partner === 'both' && pairable ? 'both' : who}
+              value={pickOf(p) === 'both' && pairable ? 'both' : who}
               options={[
                 { value: 'codex', label: 'Codex' },
                 { value: 'gemini', label: 'Gemini' },
-                ...(pairable ? [{ value: 'both', label: choice === 'council' ? 'Both: a council of three' : choice === 'task' ? 'Both: each builds, keep the better' : 'Both, side by side' }] : []),
+                ...(pairable ? [{ value: 'both', label: 'Both' }] : []),
               ]}
               onSelect={(value: string) => save(x => ({ ...x, partner: value as Prefs['partner'] }))}
             />
-            <Text dimColor>{p.partner === 'both' && !pairable ? 'one partner here: Codex · saved as your default' : gem && !gem.signedIn && who !== 'codex' ? 'sign in to Antigravity once first' : 'saved as your default'}</Text>
+            <Box flexShrink={1}>
+              <Text dimColor wrap="wrap">
+                {pickOf(p) === 'both' && !pairable
+                  ? 'one partner for this: Codex'
+                  : gem && !gem.signedIn && who !== 'codex'
+                    ? 'sign in to Antigravity once first'
+                    : who === 'both'
+                      ? choice === 'council'
+                        ? 'a council of three · saved for next time'
+                        : choice === 'task'
+                          ? 'each builds its own version, Claude keeps the better · saved for next time'
+                          : 'side by side · saved for next time'
+                      : 'saved for next time'}
+              </Text>
+            </Box>
           </Box>,
         )}
       {row('Model', <Box flexDirection="column">{who === 'both' ? [pick('codex'), pick('gemini')] : pick(who)}</Box>)}
@@ -12154,8 +12278,9 @@ function whoStarts(choice: StartChoice, p: Prefs, list: Consult[] = [], pending?
     const head = round ?? (thread ? threadOf(list, thread)[0] : undefined)
     if (head) return partnerOf(head)
   }
-  if (p.partner === 'both') return PAIRABLE.has(choice) ? 'both' : 'codex'
-  return p.partner === 'gemini' ? 'gemini' : 'codex'
+  const pick = pickOf(p)
+  if (pick === 'both') return PAIRABLE.has(choice) ? 'both' : 'codex'
+  return pick
 }
 
 /** Gemini can be picked in the pane: Antigravity is installed or running, or the pick is already Gemini's. */
@@ -12350,13 +12475,13 @@ async function confirmStart($: Engine, pending: Pending, typed: string) {
       const brief = text.replace(/\bhttps?:\/\/[^\s"'<>]+/g, '').replace(/\s+/g, ' ').trim()
       await askClaude(
         $,
-        `Convene a council on how ${page?.url} looks and works (I started it from the Claudex pane)${before ? `, against how it was at ${before.url}` : ''}: ${withWhom(p)} each score it out of 10 until ${p.partner === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${brief ? `\n\nWhat it set out to do: ${brief}` : ' Take what it set out to do from our conversation.'}\n\nClaudex screenshots the page at desktop and phone size every round, for both of you. If a view or state matters that a plain page load won't show (a menu open, a signed-in page, an error), screenshot it yourself and pass it in images. Start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", url: "${page?.url}"${before ? `, before_url: "${before.url}"` : ''}, target: ${target}, rounds: ${rounds}).`,
+        `Convene a council on how ${page?.url} looks and works (I started it from the Claudex pane)${before ? `, against how it was at ${before.url}` : ''}: ${withWhom(p)} each score it out of 10 until ${pickOf(p) === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${brief ? `\n\nWhat it set out to do: ${brief}` : ' Take what it set out to do from our conversation.'}\n\nClaudex screenshots the page at desktop and phone size every round, for both of you. If a view or state matters that a plain page load won't show (a menu open, a signed-in page, an error), screenshot it yourself and pass it in images. Start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", url: "${page?.url}"${before ? `, before_url: "${before.url}"` : ''}, target: ${target}, rounds: ${rounds}).`,
       )
       return
     }
     await askClaude(
       $,
-      `Convene a council on ${COUNCIL_SCOPES[scope]?.words ?? 'the changes'} (I started it from the Claudex pane): ${withWhom(p)} each score it out of 10 until ${p.partner === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${text ? `\n\nWhat it set out to do: ${text}` : ' Take what it set out to do from our conversation.'}\n\nFirst fix anything you already know is wrong and run the checks. Then start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", target: ${target}, rounds: ${rounds}, scope: "${scope}").`,
+      `Convene a council on ${COUNCIL_SCOPES[scope]?.words ?? 'the changes'} (I started it from the Claudex pane): ${withWhom(p)} each score it out of 10 until ${pickOf(p) === 'both' ? 'all three' : 'both'} reach ${target}, up to ${plural(rounds, 'round')}.${text ? `\n\nWhat it set out to do: ${text}` : ' Take what it set out to do from our conversation.'}\n\nFirst fix anything you already know is wrong and run the checks. Then start it with ${COUNCIL} (action "start", partner: "${partnerWords(p)}", target: ${target}, rounds: ${rounds}, scope: "${scope}").`,
     )
   } else if (pending.choice === 'joint') {
     await askClaude($, `Let's look into this together (a joint review, partner "${partnerWords(p)}"): ${withWhom(p)} each review it on your own, then compare notes and debate to one solution.\n\n${text}`)
@@ -12520,7 +12645,7 @@ function StartMenu($: Engine, el: Elements, groups: { label: string; choices: St
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="flex-start" gap={1}>
         <Box flexDirection="column" flexShrink={1}>
-          <Text bold>What should {whoName(p.partner === 'both' ? 'both' : p.partner === 'gemini' ? 'gemini' : 'codex')} do?</Text>
+          <Text bold>What should {whoName(pickOf(p))} do?</Text>
           <Text dimColor wrap="wrap">
             Pick one. The next step shows exactly what it covers; nothing runs until you press Start.
           </Text>
@@ -13800,7 +13925,7 @@ const MODEL_PARAM =
 function wantedPartner(asked: unknown, model: unknown, p: Prefs): Partner | 'both' {
   const a = String(asked ?? '').trim().toLowerCase()
   if (a === 'codex' || a === 'gemini' || a === 'both') return a
-  return partnerOfModel(String(model ?? '')) ?? p.partner ?? 'codex'
+  return partnerOfModel(String(model ?? '')) ?? pickOf(p)
 }
 
 /** The model and effort for a partner's round: Claude's pick when it is that partner's, else the person's. */
@@ -13927,6 +14052,9 @@ export const register: Register = (on, options) => {
     await loadStyles($)
     // Codex's version, account and models for the pane, without holding up the start; Antigravity's too, for Gemini.
     void preflight($).catch(() => undefined)
+    // Gemini ready as last known (this session's), until the probe says: the default pick follows it.
+    const known = await read($, gemini)
+    geminiOn = Boolean(known?.running && known.signedIn && !known.error)
     void probeGemini($, true).catch(() => undefined)
 
     const p = await read($, prefs)
@@ -13965,7 +14093,7 @@ export const register: Register = (on, options) => {
         `- work on it together, split it between you: start a job with new_job, then hand Codex parts with ${TASK} and have it review yours, each with job.\n\n` +
         "In a conversation Codex can't change the user's files (its shell is read-only there), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
         `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}; to ask how it is going without steering it, ${PEEK}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
-        `The user's picks: Codex ${p.model}, ${p.effort} reasoning; Gemini ${p.geminiModel || GEMINI_DEFAULT.model}, ${p.geminiEffort || GEMINI_DEFAULT.effort}; default partner ${p.partner ?? 'codex'}. A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
+        `The user's picks: Codex ${p.model}, ${p.effort} reasoning; Gemini ${p.geminiModel || GEMINI_DEFAULT.model}, ${p.geminiEffort || GEMINI_DEFAULT.effort}; default partner ${p.partner ?? 'both where it fits while Gemini is ready, else codex'} (both: reviews, questions, plans and joint reviews go to both; a task or council takes both only when you name partner "both"; a loop or job takes Codex). A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
         'Continue a conversation with reply_to (Codex keeps its context): your disputes after triage, a follow-up, or recheck: true after you fixed findings. Treat its findings as a colleague\'s: verify before you act. ' +
         'A plan review: leave plan empty to send the latest plan file; afterwards weigh each point, revise, and present the revised plan with a short "Codex review" section. A joint review: do your own review while Codex does its own, send yours with reply_to and mine, then compare and debate to one solution.',
       inputSchema: {
@@ -14454,7 +14582,9 @@ export const register: Register = (on, options) => {
     let wait = a.wait === true
     const p = await read($, prefs)
     await ensureCwd($)
-    const asked = wantedPartner(a.partner, a.model, p)
+    let asked = wantedPartner(a.partner, a.model, p)
+    // A default of both (not named) fits a review, not a loop or job: those take Codex.
+    if (asked === 'both' && String(a.partner ?? '').trim().toLowerCase() !== 'both' && (a.loop || a.job || a.new_job)) asked = 'codex'
     if (a.reply_to && a.new_job?.trim()) return { deny: 'new_job starts a new conversation: drop reply_to, or drop new_job to carry on this one.' }
     // Claude's own findings for a joint review start nothing new by themselves.
     if (a.reply_to && Array.isArray(a.mine)) {

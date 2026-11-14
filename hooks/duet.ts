@@ -1127,12 +1127,15 @@ ${line3}
 // The band at rest: the two of them, small, on a floor
 
 export const MINI_STAGE = { width: 92, height: 34 }
+/** With Gemini ready: Gem joins them on the floor, a step past Codex. */
+export const MINI_TRIO = { width: 126, height: 34 }
 
-export function miniStageSvg(o: { state: 'idle' | 'you' | 'working' | 'sleep'; codexSprite?: Sprite }) {
-  const { width: W, height: H } = MINI_STAGE
+export function miniStageSvg(o: { state: 'idle' | 'you' | 'working' | 'sleep'; codexSprite?: Sprite; gem?: Sprite | true; working?: 'codex' | 'gemini' }) {
+  const { width: W, height: H } = o.gem ? MINI_TRIO : MINI_STAGE
   const floor = H - 4
-  const colour = o.state === 'you' ? D.you : o.state === 'working' ? D.codex : D.violet
-  const spot = o.state === 'you' ? 22 : o.state === 'working' ? 70 : -100
+  const gemWorks = o.gem && o.state === 'working' && o.working === 'gemini'
+  const colour = o.state === 'you' ? D.you : gemWorks ? GEMINI : o.state === 'working' ? D.codex : D.violet
+  const spot = o.state === 'you' ? 22 : gemWorks ? 106 : o.state === 'working' ? 70 : -100
   const zz =
     o.state === 'sleep'
       ? `<text x="34" y="12" font-size="8" font-weight="800" fill="#fff" fill-opacity=".6">z<animate attributeName="y" values="14;6" dur="2.4s" repeatCount="3" fill="freeze"/><animate attributeName="opacity" values="0;1;0" dur="2.4s" repeatCount="3" fill="freeze"/></text>`
@@ -1143,6 +1146,7 @@ export function miniStageSvg(o: { state: 'idle' | 'you' | 'working' | 'sleep'; c
 <path d="M4 ${floor}H${W - 4}" stroke="#fff" stroke-opacity=".14"/>
 ${clawd(22, floor - 9, 1.6, o.state === 'sleep' ? 'sleep' : o.state === 'working' ? 'watch' : 'idle')}
 ${o.codexSprite ? codexSprite(o.codexSprite, 70, floor - 15, 30) : codexAvatar(70, floor - 12, 10)}
+${o.gem ? (o.gem === true ? geminiAvatar(106, floor - 11, 9) : codexSprite(o.gem, 106, floor - 13, 28)) : ''}
 ${zz}
 </svg>`
 }
@@ -1152,7 +1156,7 @@ ${zz}
 
 export type UsageWindow = { name: string; percent: number; resets?: string }
 
-export function usageCardSvg(o: { windows: UsageWindow[]; plan?: string; today?: string; reading?: string }, width_: number) {
+export function usageCardSvg(o: { windows: UsageWindow[]; plan?: string; today?: string; reading?: string; title?: string; tint?: string }, width_: number) {
   const W = Math.max(280, Math.round(width_))
   const row = 34
   const head = 34
@@ -1161,9 +1165,9 @@ export function usageCardSvg(o: { windows: UsageWindow[]; plan?: string; today?:
   const x0 = 18
   const x1 = W - 18
   let out = `<rect x=".5" y=".5" width="${W - 1}" height="${H - 1}" rx="14" fill="${D.ground}" stroke="#fff" stroke-opacity=".08"/>`
-  out += kicker(x0, 24, `Codex usage${o.plan ? ` · ${o.plan}` : ''}`, D.violet)
+  out += kicker(x0, 24, `${o.title ?? 'Codex usage'}${o.plan ? ` · ${o.plan}` : ''}`, o.tint ?? D.violet)
   if (o.reading) out += `<text x="${x1}" y="24" text-anchor="end" font-size="10.5" fill="#fff" fill-opacity=".45">${escape(o.reading)}</text>`
-  if (!o.windows.length) out += `<text x="${x0}" y="${head + 16}" font-size="12" fill="#fff" fill-opacity=".55">No reading yet: it comes with the next Codex run.</text>`
+  if (!o.windows.length) out += `<text x="${x0}" y="${head + 16}" font-size="12" fill="#fff" fill-opacity=".55">No reading yet: it comes with the next ${escape((o.title ?? 'Codex usage').replace(/ usage$/, ''))} run.</text>`
   o.windows.forEach((w, i) => {
     const y = head + i * row
     const p = Math.max(0, Math.min(100, w.percent))

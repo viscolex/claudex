@@ -120,6 +120,7 @@ function world(
     /** Mid-run, Codex answers a side question from its inbox (or, "fail", cannot). */
     aside?: true | 'fail'
     /** Antigravity, for Gemini: its agent starts (the default), will not start, holds no account, or is not installed. */
+    /** Antigravity for Gemini: absent (the default, as before Gemini), or installed and in this state. */
     antigravity?: 'running' | 'closed' | 'signedOut' | 'missing'
     /** Gemini's runs wait for the gemini gate. */
     holdGemini?: boolean
@@ -190,8 +191,8 @@ function world(
       }
       // Antigravity, for Gemini: its state, models and quota.
       if (script === 'antigravity-probe.mjs') {
-        if (opts.antigravity === 'closed' || opts.antigravity === 'missing' || opts.antigravity === 'signedOut') {
-          return ok(JSON.stringify({ ok: true, running: false, installed: opts.antigravity !== 'missing', signIn: opts.antigravity === 'signedOut' }))
+        if (!opts.antigravity || opts.antigravity === 'closed' || opts.antigravity === 'missing' || opts.antigravity === 'signedOut') {
+          return ok(JSON.stringify({ ok: true, running: false, installed: Boolean(opts.antigravity) && opts.antigravity !== 'missing', signIn: opts.antigravity === 'signedOut' }))
         }
         return ok(
           JSON.stringify({
@@ -2734,7 +2735,7 @@ test('a side answer given in the round JSON reads as words', () => {
 })
 
 test('Gemini reviews through Antigravity: its own bridge, model and name, read steps, and the result in its name', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-gem', request: 'Review the cache change.', title: 'Cache change', partner: 'gemini' } as never))
   expect(asked).toContain('Asked Gemini (gemini-4-hydrogen, high reasoning)')
@@ -2759,7 +2760,7 @@ test('Gemini reviews through Antigravity: its own bridge, model and name, read s
 })
 
 test('both partners side by side: one conversation each, each told of the other, both answers in their own names', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   w.gates.review?.open()
   const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-both', request: 'Review the cache change.', title: 'Cache change', partner: 'both', wait: true } as never))
@@ -2774,8 +2775,12 @@ test('both partners side by side: one conversation each, each told of the other,
   const answers = w.told.filter(t => t.includes('answered conversation'))
   expect(answers.some(t => t.includes('Codex (gpt-6.1-sol'))).toBe(true)
   expect(answers.some(t => t.includes('Gemini (gemini-4-hydrogen'))).toBe(true)
-  // A build loop takes one partner.
+  // A build loop takes one partner: named both, it is refused; with both as the default, Codex takes it.
   expect(said(await $.tool.call({ tool: ASK, request: 'Loop it.', partner: 'both', loop: true } as never))).toContain('A build loop or a job takes one partner')
+  const looped = said(await $.tool.call({ tool: ASK, request: 'Review my changes in a loop.', scope: 'session', loop: true } as never))
+  expect(looped).not.toContain('takes one partner')
+  expect(looped).toContain('Codex')
+  expect(looped).not.toContain('Gemini')
 })
 
 test('Gemini needs Antigravity installed and signed in once, not open: each missing piece is said plainly, and nothing starts', { timeoutMs: 30_000 }, async ($, on) => {
@@ -2794,7 +2799,7 @@ test('without Antigravity installed, Gemini says so', { timeoutMs: 30_000 }, asy
 })
 
 test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conversation, and the person can make Gemini the default', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const first = said(await $.tool.call({ tool: ASK, request: 'What does the cache key include?', kind: 'question', model: 'gemini-4-argon', effort: 'medium' } as never))
   expect(first).toContain('Asked Gemini (gemini-4-argon, medium reasoning)')
@@ -2821,7 +2826,7 @@ test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conver
 })
 
 test('a council sits Claude with Gemini: its rounds run through Antigravity and the reveal names Gemini', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'gemini' } as never))
   expect(started).toContain('you and Gemini (gemini-4-hydrogen, high reasoning)')
@@ -2837,7 +2842,7 @@ test('a council sits Claude with Gemini: its rounds run through Antigravity and 
 })
 
 test('both build a task side by side, each in its own worktree, and each version tells Claude to compare before applying', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const asked = said(await $.tool.call({ tool: TASK, tool_use_id: 'tu-bake', request: 'Add retry to the fetch helper.', partner: 'both' } as never))
   expect(asked).toContain('Both are building it, side by side')
@@ -2861,7 +2866,7 @@ test('both build a task side by side, each in its own worktree, and each version
 })
 
 test('a joint review with both: three looks, Claude hands its findings in once, and both partners compare notes with them', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const started = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-j3', request: 'Review the cache change.', kind: 'joint', partner: 'both' } as never))
   expect(started).toContain('Joint review, three ways')
@@ -2885,7 +2890,7 @@ test('a joint review with both: three looks, Claude hands its findings in once, 
 })
 
 test('a council of three: two councils side by side, Claude scores once into both, and each reveal says where the other stands', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   w.gates.review?.open()
   const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'both', target: 9 } as never))
@@ -2906,15 +2911,17 @@ test('a council of three: two councils side by side, Claude scores once into bot
 })
 
 test('the New panel picks who, model and effort: saved for next time, and a review with both starts as one pair', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   await w.clock.settle()
   w.gates.review?.open()
   const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
   await pane.press({ key: 'new-New' })
   await pane.press({ key: 'start-pick-changes' })
-  // Who, offered once Antigravity is there; both, then each partner's own model and effort.
-  expect(await pane.find({ key: 'confirm-who' })).toBeDefined()
+  // Who, offered once Antigravity is there: both by default while Gemini is ready, each with its own model and effort.
+  expect(String((await pane.find({ key: 'confirm-who' }))?.props?.value)).toBe('both')
+  expect(await pane.find({ key: 'confirm-model-gemini' })).toBeDefined()
+  await pane.select({ key: 'confirm-who', value: 'codex' })
   expect(await pane.find({ key: 'confirm-model-gemini' })).toBeUndefined()
   await pane.select({ key: 'confirm-who', value: 'both' })
   expect(await pane.find({ type: 'Text', text: /Codex and Gemini each review it, side by side/ })).toBeDefined()
@@ -2959,7 +2966,7 @@ test('the New panel picks who, model and effort: saved for next time, and a revi
 })
 
 test('a fix goes to the partner that found it, whatever the pick, and its buttons name that partner', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on)
+  const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   await w.clock.settle()
   w.gates.review?.open()
@@ -2969,7 +2976,7 @@ test('a fix goes to the partner that found it, whatever the pick, and its button
     await w.clock.settle()
     await w.clock.advance(1500)
   }
-  // The person's pick is Codex; the finding is Gemini's.
+  // Whoever is picked (both, the default here), the finding is Gemini's.
   const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
   await pane.press({ key: `thread-open-${id}` })
   await pane.press({ key: `fold-${id}:F1` })
@@ -2981,9 +2988,21 @@ test('a fix goes to the partner that found it, whatever the pick, and its button
   expect(await pane.find({ type: 'Text', text: 'Let Gemini fix this finding' })).toBeDefined()
   expect(String((await pane.find({ key: 'confirm-go' }))?.props?.label)).toBe('Hand it to Gemini')
   await pane.press({ key: 'confirm-cancel' })
-  // The menu names the person's pick, Codex.
+  // The menu names the pick: both, by default while Gemini is ready; Codex once the person picks it.
   await pane.press({ key: 'back' })
   await pane.press({ key: 'new-New' })
-  expect(String((await pane.find({ key: 'start-pick-question' }))?.props?.label)).toBe('Ask Codex a question about the code')
+  expect(String((await pane.find({ key: 'start-pick-question' }))?.props?.label)).toBe('Ask Codex and Gemini a question about the code')
   await pane.unmount()
+  const board = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await board.press({ key: 'start-close' })
+  await board.press({ key: 'board-more' })
+  // The settings: who works, then one row per partner of the same shape.
+  expect(String((await board.find({ key: 'pref-partner' }))?.props?.value)).toBe('both')
+  expect(await board.find({ type: 'Text', text: /Reviews, questions and plans go to both/ })).toBeDefined()
+  expect(String((await board.find({ key: 'pref-gemini-model' }))?.props?.label)).toBe('Model')
+  expect(String((await board.find({ key: 'pref-model' }))?.props?.label)).toBe('Model')
+  await board.select({ key: 'pref-partner', value: 'codex' })
+  await board.press({ key: 'new-New' })
+  expect(String((await board.find({ key: 'start-pick-question' }))?.props?.label)).toBe('Ask Codex a question about the code')
+  await board.unmount()
 })
