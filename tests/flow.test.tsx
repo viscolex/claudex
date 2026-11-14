@@ -3031,3 +3031,61 @@ test('a session the app moves from its spare folder to the project runs there: r
     expect(JSON.parse(args[args.indexOf('-Images') + 1] as string)).toEqual(['C:\\repo\\.tmp\\caps\\home.png'])
   }
 })
+
+test('a finished round keeps its result when other writes keep beating its own for a while (a busy partner beside it)', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  // The rounds' list turns away a run of writes, as a partner streaming beside it does: each try finds the list newer.
+  let misses = 0
+  on('state.set', { plugin: 'claudex', key: 'consults' }, async (_: unknown, e: any, next: (e: any) => Promise<any>) => {
+    if (misses > 0) {
+      misses--
+      return { value: { isSet: false, version: 0 } }
+    }
+    return next(e)
+  })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const asked = said(await $.tool.call({ tool: ASK, request: 'Review the cache change.', title: 'Cache change' } as never))
+  const id = asked.match(/conversation (\w{4})/)?.[1] as string
+  await w.clock.settle()
+  misses = 100
+  w.gates.review?.open()
+  for (let i = 0; i < 20 && !w.told.some(t => t.includes('answered conversation')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(500)
+  }
+  expect(misses).toBe(0)
+  expect(w.told.some(t => t.includes('answered conversation'))).toBe(true)
+  expect(w.told.join('\n')).not.toContain('written by another')
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.press({ key: `thread-open-${id}` })
+  expect(await pane.find({ type: 'Text', text: /failed/i })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('a council of three keeps both partners\' scores when their writes keep colliding', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running' })
+  // Every other write to the rounds' list is beaten in long runs, past the engine's own retries.
+  let misses = 0
+  on('state.set', { plugin: 'claudex', key: 'consults' }, async (_: unknown, e: any, next: (e: any) => Promise<any>) => {
+    if (misses > 0) {
+      misses--
+      return { value: { isSet: false, version: 0 } }
+    }
+    return next(e)
+  })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'both', target: 9 } as never))
+  const codexId = started.match(/Codex's (\w{4})/)?.[1] as string
+  await w.clock.settle()
+  misses = 150
+  w.gates.review?.open()
+  for (let i = 0; i < 20 && (misses > 0 || !w.told.some(t => t.includes('Gemini has scored'))); i++) {
+    await w.clock.settle()
+    await w.clock.advance(500)
+  }
+  const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: codexId, score: 8.8, summary: 'Close.' } as never))
+  expect(reveal).not.toContain('did not score')
+  expect(reveal).not.toContain('written by another')
+  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toMatch(/Codex \(gpt-6\.1-sol\): \d+(\.\d)?\/10/)
+})

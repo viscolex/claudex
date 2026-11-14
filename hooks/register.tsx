@@ -1268,7 +1268,7 @@ export async function migrate($: Engine) {
         if (old.consults?.length) {
           const known = new Set((await read($, consults)).map(c => c.id))
           const fresh = old.consults.filter(c => !known.has(c.id))
-          await update($, consults, list => [...list, ...fresh])
+          await writeConsults($, list => [...list, ...fresh])
         }
         if (old.usage && !(await read($, usage))) await update($, usage, () => old.usage as Usage)
       }
@@ -1393,8 +1393,34 @@ export async function find($: Engine, id: string) {
   return (await all($)).find(c => c.id === id)
 }
 
+/** The rounds' writes in flight: each waits for the one before, so the mod's own writers never race. */
+let consultsWrites: Promise<unknown> = Promise.resolve()
+
+/**
+ * Changes the rounds' list. Every round lives in this one list, and each write is a versioned replace of all of
+ * it: two runs streaming side by side (a council of three, both partners) kept beating each other's writes until
+ * the engine gave up (64 misses), and a finished round's score was lost with it. So the mod's writes go one at a
+ * time, and a write another writer beats every time still waits a moment and goes again, a few times, before it
+ * gives up.
+ */
+export function writeConsults($: Engine, fn: (list: Consult[]) => Consult[]): Promise<Consult[]> {
+  const run = async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await update($, consults, fn)
+      } catch (err) {
+        if (attempt >= 5 || !/written by another/i.test(message(err))) throw err
+        await new Promise<void>(done => $.clock.after(40 * 2 ** attempt + Math.floor(Math.random() * 40), () => done()))
+      }
+    }
+  }
+  const next = consultsWrites.then(run, run)
+  consultsWrites = next.catch(() => undefined)
+  return next
+}
+
 export async function patch($: Engine, id: string, fn: (c: Consult) => Consult) {
-  await update($, consults, list => list.map(c => (c.id === id ? fn(c) : c)))
+  await writeConsults($, list => list.map(c => (c.id === id ? fn(c) : c)))
 }
 
 export function threadOf(list: Consult[], thread: string) {
@@ -1964,7 +1990,7 @@ function parseCouncil(text: string): CouncilReply | undefined {
 
 /** Codex's round lands: its score and findings, kept sealed from Claude until Claude's seat is in. */
 async function finishCouncil($: Engine, id: string, reply: CouncilReply, finishedAt: number) {
-  await update($, consults, list => {
+  await writeConsults($, list => {
     const mine = list.find(c => c.id === id)
     if (!mine) return list
     const head = list.find(c => c.thread === mine.thread && c.round === 1)
@@ -2035,7 +2061,7 @@ export async function submitSeat(
   const used = (s.head.mine ?? []).length
   const mine: Finding[] = seat.findings.map((f, i) => ({ ...f, id: `C${used + i + 1}`, state: 'open' }))
   const at = Date.now()
-  await update($, consults, current =>
+  await writeConsults($, current =>
     current.map(c => {
       if (c.id === s.head.id && mine.length) c = { ...c, mine: [...(c.mine ?? []), ...mine] }
       if (c.id === s.last.id) c = { ...c, seat: { score: clampScore(seat.score), summary: seat.summary.trim(), gap: seat.gap?.trim() || undefined, findings: mine.map(f => f.id), parked: seat.parked?.length ? seat.parked : undefined, at, toolUseId: seat.toolUseId } }
@@ -2228,7 +2254,7 @@ export async function nextCouncilRound(
     findings: [],
     responses: [],
   }
-  await update($, consults, current => [
+  await writeConsults($, current => [
     consult,
     ...current.map(c =>
       c.thread !== thread
@@ -2786,7 +2812,7 @@ async function mergeChats($: Engine, first: boolean) {
   const before = new Map(local.map(c => [c.id, sameness(c)]))
   // Only when something changed: every write draws the pane and the band again.
   const changed = merged.length !== local.length || merged.some(m => before.get(m.id) !== sameness(m))
-  if (changed) await update($, consults, current => {
+  if (changed) await writeConsults($, current => {
     const out: Consult[] = []
     const ids = new Set<string>()
     for (const c of current) {
@@ -3742,7 +3768,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
 }
 
 async function finishReview($: Engine, id: string, reply: Reply, finishedAt: number) {
-  await update($, consults, list => {
+  await writeConsults($, list => {
     const mine = list.find(c => c.id === id)
     if (!mine) return list
     const used = threadFindings(list, mine.thread).length
@@ -4186,7 +4212,7 @@ async function removeFollowUp($: Engine, thread: string, followUp: string) {
   const removed = await onThread(thread, async () => {
     if (claimedFollowUps.has(followUp)) return false
     claimedFollowUps.add(followUp)
-    await update($, consults, list =>
+    await writeConsults($, list =>
       list.map(c => (c.thread === thread && c.followups?.some(f => f.id === followUp && f.state === 'queued') ? { ...c, followups: (c.followups ?? []).map(f => (f.id === followUp ? { ...f, state: 'dropped' as const } : f)) } : c)),
     )
     await persist($)
@@ -4197,7 +4223,7 @@ async function removeFollowUp($: Engine, thread: string, followUp: string) {
 
 /** Drops what was queued for a thread's next round: its round was stopped. */
 async function dropFollowUps($: Engine, thread: string) {
-  await update($, consults, list => list.map(c => (c.thread === thread && c.followups?.some(f => f.state === 'queued') ? { ...c, followups: (c.followups ?? []).map(f => (f.state === 'queued' ? { ...f, state: 'dropped' as const } : f)) } : c)))
+  await writeConsults($, list => list.map(c => (c.thread === thread && c.followups?.some(f => f.state === 'queued') ? { ...c, followups: (c.followups ?? []).map(f => (f.state === 'queued' ? { ...f, state: 'dropped' as const } : f)) } : c)))
 }
 
 /** What Codex reads at the start of a round of follow-ups. */
@@ -4235,7 +4261,7 @@ async function startFollowUpsNow($: Engine, thread: string): Promise<{ ok: boole
   const items = queued.map(x => x.f)
   const from: FollowUp['from'] = items.some(f => f.from === 'claude') ? 'claude' : 'user'
   const mark = async (fields: Partial<FollowUp>) => {
-    await update($, consults, current =>
+    await writeConsults($, current =>
       current.map(c => (queued.some(q => q.round === c.id) ? { ...c, followups: (c.followups ?? []).map(f => (queued.some(q => q.f.id === f.id) ? { ...f, ...fields } : f)) } : c)),
     )
     await persist($)
@@ -4625,7 +4651,7 @@ export async function undoTask($: Engine, thread: string) {
   for (const f of fixList(head)) {
     const now = allFindings(await all($), f.thread).find(x => x.f.id === f.finding)?.f.state
     if (now === 'fixed') await setFindingState($, f.thread, f.finding, 'open')
-    await update($, consults, list =>
+    await writeConsults($, list =>
       list.map(c => (c.thread === f.thread ? { ...c, findings: c.findings.map(x => (x.id === f.finding ? { ...x, applied: undefined } : x)), mine: c.mine?.map(x => (x.id === f.finding ? { ...x, applied: undefined } : x)) } : c)),
     )
   }
@@ -4737,7 +4763,7 @@ export async function startRevision($: Engine, thread: string, r: { from: 'claud
     ? revisePrompt({ from: r.from, notes, round })
     : `${taskPrompt({ from: head.from, request: head.request, context: head.context, files: [] })}\n\n${revisePrompt({ from: r.from, notes, round })}`
   consult.sent = prompt
-  await update($, consults, current => [consult, ...current.map(c => (c.id === last.id && c.task ? { ...c, task: { ...c.task, state: 'revised' as const } } : c))])
+  await writeConsults($, current => [consult, ...current.map(c => (c.id === last.id && c.task ? { ...c, task: { ...c.task, state: 'revised' as const } } : c))])
   await persist($)
   return { consult, prompt }
 }
@@ -4827,7 +4853,7 @@ export async function startFirst($: Engine, s: Start) {
           attached: { background: Boolean(s.context), evidence: Boolean(s.evidence) },
         })
   consult.sent = prompt
-  await update($, consults, current => [consult, ...current])
+  await writeConsults($, current => [consult, ...current])
   return { consult, prompt }
 }
 
@@ -4916,7 +4942,7 @@ export async function startReply(
       ? comparePrompt(head.mine ?? [], head.myTake, findings)
       : replyPrompt({ kind: r.kind, from: r.from, message: r.message, disputes, findings: r.kind === 'recheck' ? [...findings, ...(head.mine ?? []).filter(f => f.state === 'open')] : findings })
   consult.sent = prompt
-  await update($, consults, current => [consult, ...current])
+  await writeConsults($, current => [consult, ...current])
   return { consult, prompt }
 }
 
@@ -5228,14 +5254,14 @@ export async function userReply($: Engine, thread: string, kind: 'reply' | 'rech
 /** A fix for a finding went in: it stays open, marked so, until it is checked. */
 async function setFindingApplied($: Engine, thread: string, findingId: string) {
   const at = Date.now()
-  await update($, consults, list =>
+  await writeConsults($, list =>
     list.map(c => (c.thread === thread ? { ...c, findings: c.findings.map(f => (f.id === findingId && f.state === 'open' ? { ...f, applied: at } : f)), mine: c.mine?.map(f => (f.id === findingId && f.state === 'open' ? { ...f, applied: at } : f)) } : c)),
   )
   await persist($)
 }
 
 export async function setFindingState($: Engine, thread: string, findingId: string, state: Finding['state']) {
-  await update($, consults, list =>
+  await writeConsults($, list =>
     list.map(c =>
       c.thread === thread
         ? { ...c, findings: c.findings.map(f => (f.id === findingId ? { ...f, state } : f)), mine: c.mine?.map(f => (f.id === findingId ? { ...f, state } : f)) }
@@ -5260,7 +5286,7 @@ export async function recordTriage(
   const unknown = verdicts.filter(v => !known.has(v.id)).map(v => v.id)
   if (unknown.length) throw new Error(`Unknown finding ${unknown.join(', ')} in ${threadId}. Its findings: ${[...known].join(', ') || 'none'}.`)
   const latest = rounds[rounds.length - 1] as Consult
-  await update($, consults, current =>
+  await writeConsults($, current =>
     current.map(c => {
       if (c.thread !== threadId) return c
       const findings = c.findings.map(f => {
@@ -11601,7 +11627,7 @@ export async function deleteThread($: Engine, thread: string) {
   }
   trash.set(thread, rounds)
   forgetThread(thread, true)
-  await update($, consults, current => current.filter(c => c.thread !== thread))
+  await writeConsults($, current => current.filter(c => c.thread !== thread))
   await persist($)
   await update($, view, v => ({ ...v, undo: JSON.stringify({ thread, title: head.title }), thread: v.thread === thread ? '' : v.thread, renaming: '', rowMenu: '' }))
 }
@@ -11615,7 +11641,7 @@ export async function undoDelete($: Engine) {
   const rounds = trash.get(thread)
   if (rounds) {
     forgetThread(thread, false)
-    await update($, consults, current => [...rounds, ...current].sort((a, b) => b.createdAt - a.createdAt))
+    await writeConsults($, current => [...rounds, ...current].sort((a, b) => b.createdAt - a.createdAt))
     trash.delete(thread)
     await persist($)
   }
@@ -11633,7 +11659,7 @@ export async function togglePin($: Engine, thread: string) {
 export async function renameThread($: Engine, thread: string, title: string) {
   const name = cut(title.trim(), 80)
   if (name) {
-    await update($, consults, current => current.map(c => (c.thread === thread ? { ...c, title: name } : c)))
+    await writeConsults($, current => current.map(c => (c.thread === thread ? { ...c, title: name } : c)))
     await persist($)
   }
   await setView($, { renaming: '' })
@@ -13958,7 +13984,7 @@ async function devSample($: Engine, which: string) {
   // "purge": the samples go for good, as a deleted conversation does (marked gone, so no chat's file brings them back).
   if (which === 'purge') {
     const samples = [...new Set((await read($, consults)).filter(c => /^DV\d\d$/.test(c.thread) && c.request === 'Sample').map(c => c.thread))]
-    await update($, consults, list => list.map(c => (samples.includes(c.thread) && WAITING.has(c.status) ? { ...c, status: 'stopped' as Status } : c)))
+    await writeConsults($, list => list.map(c => (samples.includes(c.thread) && WAITING.has(c.status) ? { ...c, status: 'stopped' as Status } : c)))
     for (const t of samples) await deleteThread($, t)
     await persist($)
     return
@@ -13993,7 +14019,7 @@ async function devSample($: Engine, which: string) {
   else if (which === 'several') fresh = [reading('DV05', 'Review the pane redesign'), base('DV06', { kind: 'task', title: 'Bundle the mascot', status: 'thinking', steps: [step('Edit', 'scripts/mascot.mjs', 10)], task: { worktree: 'C:/wt/DV06', base: 'abc', state: 'working' }, createdAt: at - 40_000, startedAt: at - 40_000 })]
   // Earlier samples stop and leave the band (this chat's file keeps them, so they are not dropped).
   const old = (await read($, consults)).filter(c => c.id.startsWith('DV') && !fresh.some(f => f.id === c.id))
-  await update($, consults, list => [...fresh, ...list.filter(c => !fresh.some(f => f.id === c.id)).map(c => (old.some(o => o.id === c.id) ? { ...c, status: 'stopped' as Status, finishedAt: c.finishedAt ?? at, asks: [] } : c))])
+  await writeConsults($, list => [...fresh, ...list.filter(c => !fresh.some(f => f.id === c.id)).map(c => (old.some(o => o.id === c.id) ? { ...c, status: 'stopped' as Status, finishedAt: c.finishedAt ?? at, asks: [] } : c))])
   await update($, view, v => ({ ...v, dismissed: [...(v.dismissed ?? []), ...old.map(c => c.id)].slice(-60) }))
   await persist($)
   if (which === 'verdict') await update($, view, v => ({ ...v, seenAt: at - 60_000, dismissed: (v.dismissed ?? []).filter(id => id !== 'DV04') }))
@@ -14044,13 +14070,13 @@ export const register: Register = (on, options) => {
     await update($, prefs, p => ({ ...p, model: host.defaults.model, effort: host.defaults.effort, ...(storedPrefs ?? {}) }))
     await migrate($)
     await joinChats($, history)
-    if (!thisChat() && !(await read($, consults)).length) await update($, consults, () => history)
+    if (!thisChat() && !(await read($, consults)).length) await writeConsults($, () => history)
 
     // Results from before this session are not news on its band.
     await update($, view, v => ({ ...v, seenAt: v.seenAt || Date.now() }))
 
     // Runs a reload or a restart cut short (this chat's; another chat's run carries on there).
-    await update($, consults, list =>
+    await writeConsults($, list =>
       list.map(c =>
         !ours(c)
           ? c
