@@ -3006,3 +3006,28 @@ test('a fix goes to the partner that found it, whatever the pick, and its button
   expect(String((await board.find({ key: 'start-pick-question' }))?.props?.label)).toBe('Ask Codex a question about the code')
   await board.unmount()
 })
+
+test('a session the app moves from its spare folder to the project runs there: relative paths and both partners follow it', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running' })
+  // The desktop app starts a session in a spare folder, then moves it to the project.
+  const spare = 'C:\\Users\\me\\.claude\\spares\\spare-AbC123'
+  let root = spare
+  on('session.root', () => ({ value: root }))
+  on('classic.CwdChanged', () => ({}))
+  await $.session.start({ cwd: spare, surface: 'desktop', isInteractive: true } as never)
+  root = 'C:\\repo'
+  await $.classic.CwdChanged({ old_cwd: spare, new_cwd: 'C:\\repo' } as never)
+  w.files.set('C:\\repo\\.tmp\\caps\\home.png', { text: 'png', mtimeMs: 1 })
+  w.gates.review?.open()
+  const asked = said(await $.tool.call({ tool: ASK, request: 'Review how the home screen reads.', title: 'Home screen', partner: 'both', images: ['.tmp/caps/home.png'] } as never))
+  expect(asked).not.toContain('Picture not found')
+  for (let i = 0; i < 6 && w.spawns.filter(a => /appserver\.mjs|antigravity\.mjs/.test(a.join(' '))).length < 2; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  for (const bridge of ['appserver.mjs', 'antigravity.mjs']) {
+    const args = w.spawns.find(a => a.join(' ').includes(bridge)) as readonly string[]
+    expect(args[args.indexOf('-Cwd') + 1]).toBe('C:\\repo')
+    expect(JSON.parse(args[args.indexOf('-Images') + 1] as string)).toEqual(['C:\\repo\\.tmp\\caps\\home.png'])
+  }
+})

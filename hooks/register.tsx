@@ -521,7 +521,16 @@ export async function openInEditor($: Engine, file: string, line?: number) {
   }
 }
 
+/**
+ * The project the session works in, asked afresh: its root, which follows the session when it moves
+ * (the desktop app starts a session in a spare folder, then moves it to the project; /cd and worktrees
+ * move it too). Codex and Gemini run there, and relative paths resolve against it.
+ */
 export async function ensureCwd($: Engine) {
+  try {
+    const root = await $.session.root()
+    if (root) host.cwd = root
+  } catch {}
   if (!host.cwd) host.cwd = await $.session.cwd()
   return host.cwd
 }
@@ -13994,6 +14003,14 @@ export const register: Register = (on, options) => {
   const opts = (options ?? {}) as { model?: string; effort?: string }
   host.defaults = { model: opts.model?.trim() || 'gpt-6.1-sol', effort: opts.effort?.trim() || 'high' }
 
+  // The session moved to another folder (the desktop app moves a new session from its spare folder to
+  // the project): Claudex follows its root, so runs, paths and the pane's lists are that project's.
+  on('classic.CwdChanged', async ($, e, next) => {
+    const result = await next(e)
+    await ensureCwd($)
+    return result
+  })
+
   on('session.start', async ($, e, next) => {
     // Each on its own: while the Codex mod Claudex replaces is still installed, its /images is taken.
     for (const c of [
@@ -14006,6 +14023,7 @@ export const register: Register = (on, options) => {
     }
     const result = await next(e)
     host.cwd = e.cwd
+    await ensureCwd($)
     // Which system: Windows says so (and its home has a drive letter); a Mac's home is under /Users.
     host.home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
     host.windows = (await $.env.get('OS')) === 'Windows_NT' || /^[A-Za-z]:[\\/]/.test(host.home)

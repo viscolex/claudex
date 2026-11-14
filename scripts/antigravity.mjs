@@ -500,17 +500,50 @@ function schemaText() {
   return `When you have finished, your final reply must be only one JSON object matching this JSON schema: no other words and no code fence. Every property it lists is required.\n${JSON.stringify(schema)}`
 }
 
-function imagesOf() {
+/** The most pictures one message carries, and their most bytes together (Gemini takes about 20 MB inline). */
+const MAX_PICTURES = 20
+const MAX_PICTURE_BYTES = 14 * 1024 * 1024
+
+/**
+ * The run's pictures for its first message: those that fit, as Antigravity's agent takes them ("media" with
+ * "inlineData"; its older "images" field, and "media" with any other field, are accepted and dropped without
+ * a word), and a note that names each one in order, and any left out, so Gemini knows what it is looking at.
+ */
+function picturesOf() {
   let list = []
   try {
     list = JSON.parse(opts.images || '[]')
   } catch {}
   const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
-  return (Array.isArray(list) ? list : [])
-    .map(String)
-    .filter(p => existsSync(p) && types[extname(p).toLowerCase()])
-    .slice(0, 10)
-    .map(p => ({ base64Data: readFileSync(p).toString('base64'), mimeType: types[extname(p).toLowerCase()], caption: basename(p) }))
+  const media = []
+  const named = []
+  const left = []
+  let bytes = 0
+  for (const p of (Array.isArray(list) ? list : []).map(String)) {
+    const type = types[extname(p).toLowerCase()]
+    if (!type || !existsSync(p)) {
+      left.push(`${p} (${type ? 'not found' : 'not a picture Gemini reads'})`)
+      continue
+    }
+    let size = 0
+    try {
+      size = statSync(p).size
+    } catch {}
+    if (media.length >= MAX_PICTURES || bytes + size > MAX_PICTURE_BYTES) {
+      left.push(`${p} (over what one message can carry)`)
+      continue
+    }
+    bytes += size
+    media.push({ mimeType: type, inlineData: readFileSync(p).toString('base64') })
+    named.push(`${media.length}. ${basename(p)} (${p})`)
+  }
+  const note = [
+    named.length ? `Attached to this message, in order (${named.length} picture${named.length === 1 ? '' : 's'}):\n${named.join('\n')}` : '',
+    left.length ? `Not attached: ${left.join('; ')}.` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+  return { media, note }
 }
 
 function cascadeConfig() {
@@ -733,8 +766,10 @@ async function main() {
       if (opts.title) call(hub, 'UpdateConversationAnnotations', { cascadeId, annotations: { title: `Claudex: ${String(opts.title).slice(0, 100)}` }, mergeAnnotations: true }, 15_000).catch(() => undefined)
     }
     out({ type: 'thread.started', thread_id: cascadeId })
-    const message = [opts.thread ? '' : instructions && `How you work in this conversation:\n${instructions}`, opts.thread ? '' : context, prompt, schema].filter(Boolean).join('\n\n')
-    await call(hub, 'SendUserCascadeMessage', { cascadeId, items: [{ text: message }], ...(opts.thread ? {} : { images: imagesOf() }), cascadeConfig: cascadeConfig() }, 60_000)
+    // The round's own pictures go with its message, every round, as they do for Codex (a council's fresh screenshots).
+    const pictures = picturesOf()
+    const message = [opts.thread ? '' : instructions && `How you work in this conversation:\n${instructions}`, opts.thread ? '' : context, prompt, pictures.note, schema].filter(Boolean).join('\n\n')
+    await call(hub, 'SendUserCascadeMessage', { cascadeId, items: [{ text: message }], ...(pictures.media.length ? { media: pictures.media } : {}), cascadeConfig: cascadeConfig() }, 120_000)
   } catch (err) {
     return fail(err.kind === 'antigravityNotRunning' ? 'Antigravity is not running. Open the Antigravity app (signed in), then run it again.' : String(err.message ?? err), err.kind)
   }
