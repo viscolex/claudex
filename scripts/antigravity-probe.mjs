@@ -1,0 +1,101 @@
+// Asks the running Antigravity app's agent whether it is signed in, which
+// Gemini models it offers and how much of the plan's quota is left. No model
+// runs. Prints one JSON line:
+//
+//   { ok: true, running: true, version, signedIn, plan, models: [...], usage: { groups: [...] } }
+//   { ok: true, running: false }                     Antigravity is not running (or not installed)
+//   { ok: false, stage, error }                      it is running but would not answer
+//
+//   node antigravity-probe.mjs
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { home, print, windows } from './lib.mjs'
+
+const SERVICE = 'exa.language_server_pb.LanguageServerService'
+
+async function call(hub, method, body = {}) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 15_000)
+  try {
+    const r = await fetch(`http://127.0.0.1:${hub.httpPort}/${SERVICE}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-codeium-csrf-token': hub.csrfToken },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    })
+    const text = await r.text()
+    if (r.status !== 200) throw new Error(`${method} ${r.status}: ${text.slice(0, 300)}`)
+    return text ? JSON.parse(text) : {}
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Where the app is installed, if it is. */
+function installed() {
+  const where = windows ? join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'Antigravity.exe') : '/Applications/Antigravity.app'
+  return existsSync(where)
+}
+
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+async function main() {
+  // The discovery file and the helpers that read models live with the bridge.
+  process.env.CLAUDEX_IMPORT = '1'
+  const { hubOf, modelsOf } = await import('./antigravity.mjs')
+  const hub = hubOf()
+  if (!hub) return print({ ok: true, running: false, installed: installed() })
+  let auth
+  try {
+    auth = await call(hub, 'GetAuthStatus')
+  } catch (err) {
+    const refused = err?.cause?.code === 'ECONNREFUSED'
+    return print(refused ? { ok: true, running: false, installed: installed() } : { ok: false, stage: 'auth', error: String(err?.message ?? err) })
+  }
+  const signedIn = auth?.authResult?.hasValidAuth === true
+  const out = { ok: true, running: true, installed: true, version: String(hub.lsVersion ?? ''), signedIn }
+  try {
+    const status = await call(hub, 'GetUserStatus')
+    out.plan = status?.userStatus?.planStatus?.planInfo?.planName ?? null
+  } catch {}
+  try {
+    // Google's own models, one row each with the efforts it comes in; the default first.
+    const data = await call(hub, 'GetCascadeModelConfigData')
+    const all = modelsOf(data).filter(m => /^(gemini|orchestrator)/i.test(m.name))
+    const byId = new Map()
+    for (const m of all) {
+      const row = byId.get(m.id) ?? { id: m.id, name: m.name, efforts: [], images: m.images, quota: m.quota }
+      if (m.effort && !row.efforts.includes(m.effort)) row.efforts.push(m.effort)
+      byId.set(m.id, row)
+    }
+    const preferred = String(data?.defaultOverrideModelConfig?.modelOrAlias?.model ?? '')
+    const defaultId = all.find(m => m.model === preferred)?.id
+    out.models = [...byId.values()].map(r => ({
+      ...r,
+      efforts: r.efforts.sort((a, b) => EFFORTS.indexOf(a) - EFFORTS.indexOf(b)),
+      defaultEffort: r.efforts.includes('medium') ? 'medium' : r.efforts[0],
+      isDefault: r.id === defaultId,
+    }))
+  } catch (err) {
+    out.models = []
+    out.modelsError = String(err?.message ?? err)
+  }
+  try {
+    const q = await call(hub, 'RetrieveUserQuotaSummary')
+    out.usage = {
+      groups: (q?.response?.groups ?? []).map(g => ({
+        name: String(g.displayName ?? ''),
+        buckets: (g.buckets ?? []).map(b => ({
+          id: String(b.bucketId ?? ''),
+          window: String(b.window ?? ''),
+          label: String(b.displayName ?? ''),
+          left: typeof b.remainingFraction === 'number' ? b.remainingFraction : null,
+          resetsAt: b.resetTime ? Math.round(Date.parse(b.resetTime) / 1000) : null,
+        })),
+      })),
+    }
+  } catch {}
+  print(out)
+}
+
+main().catch(err => print({ ok: false, stage: 'start', error: String(err?.message ?? err) }))

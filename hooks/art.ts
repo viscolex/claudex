@@ -7,6 +7,8 @@
 
 export const CLAUDE = '#D97757'
 export const CODEX = '#8B93F8'
+/** Gemini's colour: a clear blue, apart from Codex's violet and the teal of building. */
+export const GEMINI = '#4C9DFF'
 export const GOOD = '#3fb950'
 export const WARN = '#d4a72c'
 /** Tasks: Codex writing code in its own copy of the repo, apart from Codex talking (its blue). */
@@ -231,6 +233,8 @@ function statWidth(items: [Icon, string, number?][]) {
 export type StagePhase = 'sending' | 'reading' | 'thinking' | 'done' | 'failed'
 
 export type Stage = {
+  /** Who does the round: Gemini's scenes draw its companion and its colour (see tint in register.tsx). */
+  partner?: 'codex' | 'gemini'
   kind: 'review' | 'task' | 'image'
   phase: StagePhase
   claudeModel: string

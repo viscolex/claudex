@@ -32,6 +32,8 @@ import type {
   CodexTaskWork as Work,
   CodexThumb as Thumb,
   CodexUsage as Usage,
+  CodexPartner as Partner,
+  GeminiInfo,
   CodexVerb as Verb,
   CodexVerdict as Verdict,
   CodexView as View,
@@ -51,6 +53,7 @@ import {
   chipSvg,
   CLAUDE,
   CODEX,
+  GEMINI,
   codexMarkSvg,
   familyColour,
   calm,
@@ -77,6 +80,7 @@ import {
   WARN,
 } from './art'
 import { type Bead, type JourneyStep, type Motion, type RowChip, JOURNEY_HEIGHT, MINI_STAGE, PANE_HERO_HEIGHT, duetCardSvg, duetHeroSvg, jobStripSvg, journeySvg, miniStageSvg, moving, rowChipSvg, usageCardSvg, duetResultSvg, duetRowSvg, paneHeroSvg, wordmarkSvg } from './duet'
+import { geminiMascot } from './gemini-art'
 import { COUNCIL_HEIGHT, type CouncilBoard, type CouncilSeatView, councilBoardSvg, councilChipSvg, scoreText } from './council'
 import type { TileSpec, TilesProps } from './tiles'
 import type { BandHero, BandJob, BandResult, BandRow, Banter, ChipKind, ClawdMood, Family, Gauge, Growing, JobPartState, Mail, PairState, PlanView, Sprite, Stage, SteerView } from './art'
@@ -133,10 +137,14 @@ export const prefs = atom({ plugin: 'claudex', key: 'prefs' } as const, {
   effort: 'high',
   lens: 'general',
   aspect: 'square',
+  geminiModel: 'gemini-4-hydrogen',
+  geminiEffort: 'high',
 } as Prefs)
 export const worktrees = atom({ plugin: 'claudex', key: 'worktrees' } as const, null as { count: number; bytes: number } | null)
 /** Codex's version, account and models, as its app server reported them (see preflight). */
 export const info = atom({ plugin: 'claudex', key: 'info' } as const, null as Info | null)
+/** Antigravity's state for Gemini: running, signed in, its models and quota (see probeGemini). */
+export const gemini = atom({ plugin: 'claudex', key: 'gemini' } as const, null as GeminiInfo | null)
 /** Every chat using the mod, as their files say (see Chats). */
 export const chats = atom({ plugin: 'claudex', key: 'chats' } as const, {} as Record<string, Chat>)
 export const poke = atom({ plugin: 'claudex', key: 'poke' } as const, { who: '', n: 0 } as { who: '' | 'claude' | 'codex'; n: number })
@@ -226,8 +234,30 @@ export function newThreadId(existing: Set<string>) {
   }
 }
 
+/** A model id as people read it: GPT-6.1-Sol, Gemini 4 Hydrogen. */
 export function codexName(model: string) {
+  if (/^(gemini|orchestrator)/i.test(model)) return model.split('-').map(w => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(' ')
   return model.replace(/^gpt-/i, 'GPT-').replace(/-(sol|astra|luna|terra)\b/i, m => `-${m.slice(1, 2).toUpperCase()}${m.slice(2)}`)
+}
+
+// ---------------------------------------------------------------------------
+// Partners: who does a round's work. Codex (OpenAI, through the Codex app) or
+// Gemini (Google, through the Antigravity app); a round that does not say is Codex's.
+
+export const PARTNER_NAME: Record<Partner, string> = { codex: 'Codex', gemini: 'Gemini' }
+/** Who does a round: Codex unless it says Gemini. */
+export const partnerOf = (c?: { partner?: Partner } | null): Partner => (c?.partner === 'gemini' ? 'gemini' : 'codex')
+/** The colour of who does a round: Codex's violet, Gemini's blue. */
+export const colourOf = (c?: { partner?: Partner } | null) => (partnerOf(c) === 'gemini' ? GEMINI : CODEX)
+/** The name of who does a round, as every line about it says it. */
+export const nameOf = (c?: { partner?: Partner } | null) => PARTNER_NAME[partnerOf(c)]
+/** Gemini's model and effort when nobody picks: Gemini 4 Hydrogen, high. */
+export const GEMINI_DEFAULT = { model: 'gemini-4-hydrogen', effort: 'high' }
+/** Which partner a model id belongs to, when it says. */
+export const partnerOfModel = (model?: string): Partner | undefined => (!model?.trim() ? undefined : /^(gemini|orchestrator)/i.test(model.trim()) ? 'gemini' : 'codex')
+/** The model and effort a new round with this partner runs with: the person's picks for it. */
+export function picksFor(p: Prefs, partner: Partner): { partner: Partner; model: string; effort: string } {
+  return partner === 'gemini' ? { partner, model: p.geminiModel || GEMINI_DEFAULT.model, effort: p.geminiEffort || GEMINI_DEFAULT.effort } : { partner, model: p.model, effort: p.effort }
 }
 
 export function claudeName(id: string) {
@@ -393,6 +423,57 @@ export async function preflight($: Engine) {
   if (!probe.signedIn) throw new Error('Codex is signed out. Open the Codex app, sign in with ChatGPT, then try again.')
   host.signedIn = true
   return codex
+}
+
+const GEMINI_CLOSED = 'Antigravity is not running, and Gemini runs through it. Open the Antigravity app (signed in with your Google account), then try again.'
+const GEMINI_MISSING = 'Gemini runs through the Antigravity app, which is not installed here. Install Antigravity and sign in with your Google account.'
+
+/** What antigravity-probe.mjs says about Gemini, kept for the pane; asked again after a minute, or when forced. */
+export async function probeGemini($: Engine, force = false): Promise<GeminiInfo> {
+  const now = await read($, gemini)
+  if (!force && now?.running && now.signedIn && Date.now() - now.at < 60_000) return now
+  let g: GeminiInfo
+  try {
+    const out = await helper($, 'antigravity-probe.mjs', [], 40_000)
+    g =
+      out.ok === false
+        ? { running: true, models: now?.models ?? [], usage: now?.usage, error: String(out.error ?? 'no answer'), at: Date.now() }
+        : {
+            running: Boolean(out.running),
+            installed: out.installed !== false,
+            signedIn: out.signedIn === true,
+            version: out.version ? String(out.version) : undefined,
+            plan: out.plan ?? null,
+            models: Array.isArray(out.models) && out.models.length ? out.models : (now?.models ?? []),
+            usage: out.usage ?? now?.usage,
+            at: Date.now(),
+          }
+  } catch (err) {
+    g = { running: false, models: now?.models ?? [], usage: now?.usage, error: message(err), at: Date.now() }
+  }
+  await update($, gemini, () => g)
+  return g
+}
+
+/** Gemini can run: the Antigravity app is running and signed in. Else why not, in words to act on. */
+export async function preflightGemini($: Engine) {
+  const g = await probeGemini($)
+  if (g.running && g.error) throw new Error(`Antigravity could not be reached: ${g.error}`)
+  if (!g.running) throw new Error(g.installed === false ? GEMINI_MISSING : GEMINI_CLOSED)
+  if (!g.signedIn) throw new Error('Antigravity is signed out. Open it, sign in with your Google account, then try again.')
+  return g
+}
+
+/** The partner can run: Codex found and signed in, or Antigravity running and signed in for Gemini. */
+export async function readyFor($: Engine, partner: Partner) {
+  if (partner === 'gemini') await preflightGemini($)
+  else await preflight($)
+}
+
+/** Who the pane's own starts go to: the person's default partner; both, where it fits and they chose both. */
+export function partnersFor(p: Prefs, kind: Kind): Partner[] {
+  if (p.partner === 'both') return kind === 'task' || kind === 'joint' || kind === 'council' ? ['codex'] : ['codex', 'gemini']
+  return [p.partner === 'gemini' ? 'gemini' : 'codex']
 }
 
 /** A warning when a usage window is at 90% or more. */
@@ -600,6 +681,8 @@ export type CodexEvents = {
   diff?: (files: { path: string; added: number; removed: number }[]) => Promise<void>
   /** A note reached Codex mid-run, or could not. */
   steer?: (id: string, ok: boolean, error?: string) => Promise<void>
+  /** A step Gemini's bridge names itself (a file read, a folder listed, a search): what Codex's commands are parsed into. */
+  stepStarted?: (item: string, verb: string, text: string, file?: string) => Promise<void>
   /** A side question about the run was answered from Codex's work so far, or could not be. */
   aside?: (id: string, r: { answer?: string; error?: string; tokens?: { input: number; cached: number; output: number } }) => Promise<void>
   /** Codex asks Claude something and waits; then the answer (or the wait running out) went back. */
@@ -757,6 +840,8 @@ export async function runCodex($: Engine, key: string, argv: string[], cwd: stri
         } else if (type === 'turn.started') await on.turnStarted?.()
         else if (kind === 'command_execution' && type === 'item.started') await on.commandStarted?.(id, String(item.command ?? ''), Number(ev.started_at_ms) || undefined)
         else if (kind === 'command_execution' && type === 'item.completed') await on.commandDone?.(id, item.exit_code ?? null, item.output ? String(item.output) : undefined, Number(ev.duration_ms) || undefined)
+        else if (kind === 'step' && type === 'item.started') await on.stepStarted?.(id, String(item.verb ?? 'Read'), String(item.text ?? ''), item.file ? String(item.file) : undefined)
+        else if (kind === 'step' && type === 'item.completed') await on.itemDone?.(id, Number(ev.duration_ms) || undefined)
         else if ((kind === 'web_search' || kind === 'mcp_tool_call') && type === 'item.completed') await on.itemDone?.(id, Number(ev.duration_ms) || undefined)
         else if (type === 'thread.forked') await on.forked?.(String(ev.from ?? ''))
         else if (type === 'fork.unavailable') await on.forkUnavailable?.(String(ev.message ?? ''))
@@ -863,8 +948,15 @@ function resetWords(u: Usage | null) {
  * A failure as the person can act on it: what Codex's kind of failure means and what to do, then Codex's
  * own words. Codex retries what can be retried before it reports a failure, so none of these is retried here.
  */
-export function explainFailure(o: Pick<CodexOutcome, 'kind' | 'status'>, raw: string, x: { model?: string; usage?: Usage | null; picture?: boolean }) {
+export function explainFailure(o: Pick<CodexOutcome, 'kind' | 'status'>, raw: string, x: { model?: string; usage?: Usage | null; picture?: boolean; partner?: Partner }) {
   const model = x.model ? codexName(x.model) : 'This model'
+  if (x.partner === 'gemini') {
+    const said = raw.trim() ? ` (Antigravity: ${cut(raw, 220)})` : ''
+    if (o.kind === 'antigravityNotRunning') return GEMINI_CLOSED
+    if (o.kind === 'modelNotFound') return `Antigravity does not offer ${model} on your plan. Pick another Gemini model in the Claudex pane (Usage & settings), then run it again.${said}`
+    if (/quota|rate limit|exhausted|capacity/i.test(raw)) return `Your Gemini quota in Antigravity is used up for now, or Gemini is busy. Its Usage & settings row says when it resets; or run this with Codex instead.${said}`
+    return raw
+  }
   const free = x.usage?.resets?.available
     ? ` You have ${x.usage.resets.available === 1 ? 'a free usage reset' : `${x.usage.resets.available} free usage resets`}: open the Claudex pane's Usage & settings and use it from the Reset row (it asks you first).`
     : ''
@@ -1832,7 +1924,7 @@ function seatWords(thread: string, target: number, round?: Consult) {
     : ''
   return [
     look,
-    `Take your seat: review the work on your own against the brief, without reading Codex's findings. Best in a fresh, read-only subagent (the Agent tool) given only the brief and what to look at, so your seat is not scoring work you wrote.`,
+    say(round)`Take your seat: review the work on your own against the brief, without reading Codex's findings. Best in a fresh, read-only subagent (the Agent tool) given only the brief and what to look at, so your seat is not scoring work you wrote.`,
     `Score it out of 10, to one decimal place (like 8.8), on the council's scale (10 nothing left worth changing for what it set out to do; 9 ready to ship, small polish at most; 8 good, a few real but minor issues; 7 works but needs fixes before it ships; 5–6 significant problems; 4 or less major problems). The bar is ${target}. Ideas beyond the brief go in parked, not the score.`,
     `Hand it in with ${COUNCIL} (action "score", council "${thread}", score, summary, gap, findings, parked).`,
   ]
@@ -1854,28 +1946,28 @@ function councilText(c: Consult, list: Consult[]) {
     const ended = s.spec.ended
     return `Council ${c.thread} has ended${ended ? `, by ${ended.by === 'user' ? 'the user' : 'you'}: ${ended.why}` : ''}. Start no more rounds of it. If the user has not heard where it stood, tell them: the scoreboard, what was still between the work and ${s.target}, and the parked ideas.\n\n${councilMarkdown(list, c.thread)}`
   }
-  if (c.status === 'failed' || c.status === 'stopped') return `${tag}: Codex did not score (${c.error ?? c.status}). The user can run it again from its card; your seat stands.`
-  if (!c.seat) return `${tag}: Codex has scored it after ${elapsed(c)}. Its score and findings stay sealed until your seat is in. ${seatWords(c.thread, s.target, c)}`
+  if (c.status === 'failed' || c.status === 'stopped') return say(c)`${tag}: Codex did not score (${c.error ?? c.status}). The user can run it again from its card; your seat stands.`
+  if (!c.seat) return say(c)`${tag}: Codex has scored it after ${elapsed(c)}. Its score and findings stay sealed until your seat is in. ${seatWords(c.thread, s.target, c)}`
   const mine = (s.head.mine ?? []).filter(f => c.seat?.findings.includes(f.id))
   const lines = [
     `${tag}: the reveal. Bar: ${s.target}/10.`,
     '',
     `Your seat: ${scoreText(c.seat.score)}/10. ${c.seat.summary}${c.seat.gap ? ` To reach ${s.target}: ${c.seat.gap}` : ''}`,
-    `Codex (${c.model}): ${scoreText(c.score)}/10. ${c.summary ?? ''}${c.gap ? ` To reach ${s.target}: ${c.gap}` : ''}`,
+    say(c)`Codex (${c.model}): ${scoreText(c.score)}/10. ${c.summary ?? ''}${c.gap ? ` To reach ${s.target}: ${c.gap}` : ''}`,
   ]
   if (c.responses.length) {
     const titles = new Map(threadFindings(list, c.thread).map(f => [f.id, f.title]))
-    lines.push('', 'Codex on its earlier findings:', ...c.responses.map(r => `- ${r.finding} (${titles.get(String(r.finding).toUpperCase()) ?? 'finding'}): ${POSITION[r.position] ?? r.position} — ${r.text}`))
+    lines.push('', voice(c, 'Codex on its earlier findings:'), ...c.responses.map(r => `- ${r.finding} (${titles.get(String(r.finding).toUpperCase()) ?? 'finding'}): ${POSITION[r.position] ?? r.position} — ${r.text}`))
   }
   const looked = [...(c.shots ?? []).map(x => x.path), ...(c.images ?? []).filter(x => !(c.shots ?? []).some(y => y.path === x))]
   if (looked.length) lines.push('', `What both seats looked at this round: ${looked.join(', ')}`)
-  lines.push('', "Codex's findings:", c.findings.length ? findingLines(c.findings) : '(none new)')
+  lines.push('', voice(c, "Codex's findings:"), c.findings.length ? findingLines(c.findings) : '(none new)')
   if (mine.length) lines.push('', "Your seat's findings:", findingLines(mine))
-  const parked = [...(c.parked ?? []).map(p => ({ ...p, by: 'Codex' })), ...(c.seat.parked ?? []).map(p => ({ ...p, by: 'your seat' }))]
+  const parked = [...(c.parked ?? []).map(p => ({ ...p, by: voice(c, 'Codex') })), ...(c.seat.parked ?? []).map(p => ({ ...p, by: 'your seat' }))]
   if (parked.length) lines.push('', 'Parked (beyond the brief: not scored, not for now):', ...parked.map(p => `- ${p.title} (${p.by})${p.detail ? `: ${p.detail}` : ''}`))
   const open = allFindings(list, c.thread).filter(x => x.f.state === 'open').map(x => x.f)
   if (open.length) {
-    lines.push('', `Still open across the council: ${open.map(f => `${f.id}${f.replies?.at(-1)?.position === 'hold' ? ' (Codex holds)' : f.replies?.at(-1)?.position === 'refine' ? ' (Codex: partly)' : ''}`).join(', ')}.`)
+    lines.push('', `Still open across the council: ${open.map(f => `${f.id}${f.replies?.at(-1)?.position === 'hold' ? voice(c, ' (Codex holds)') : f.replies?.at(-1)?.position === 'refine' ? voice(c, ' (Codex: partly)') : ''}`).join(', ')}.`)
   }
   lines.push('', councilMarkdown(list, c.thread), '', 'Next:')
   if (s.phase === 'passed') {
@@ -1892,7 +1984,7 @@ function councilText(c: Consult, list: Consult[]) {
     )
   } else {
     lines.push(
-      `Below the bar. Check every finding, both seats', against the code: either seat can be wrong. Fix the in-scope ones you agree with; take on no parked idea, and treat a finding that asks for more than the brief as parked, whoever raised it (keep the scope where it is). Run the checks the change needs (tests, types, lint). Then call ${COUNCIL} (action "next", council "${c.thread}", fixed: the ids you fixed, declined: the ids you will not fix and why, changes: what you changed, checks: what ran and how it went). Codex scores again with its context, and you take your seat again, with fresh eyes.`,
+      say(c)`Below the bar. Check every finding, both seats', against the code: either seat can be wrong. Fix the in-scope ones you agree with; take on no parked idea, and treat a finding that asks for more than the brief as parked, whoever raised it (keep the scope where it is). Run the checks the change needs (tests, types, lint). Then call ${COUNCIL} (action "next", council "${c.thread}", fixed: the ids you fixed, declined: the ids you will not fix and why, changes: what you changed, checks: what ran and how it went). Codex scores again with its context, and you take your seat again, with fresh eyes.`,
     )
   }
   return lines.join('\n')
@@ -1960,6 +2052,7 @@ export async function nextCouncilRound(
     title: s.head.title,
     request: `Round ${n}: score it again as it stands now.`,
     scope: s.head.scope,
+    ...(s.last.partner ? { partner: s.last.partner } : {}),
     model: s.last.model,
     effort: s.head.effort,
     codexThread,
@@ -2655,9 +2748,8 @@ export function tokenShort(c: Consult) {
 // What Codex is told
 
 const ROLE = {
-  claude:
-    'You are Codex, giving an independent second opinion to Claude, another AI coding agent that is working with the user in this repository. The user follows the exchange.',
-  user: 'You are Codex. The user, who works in this repository with Claude (another AI coding agent), asks you directly for an independent opinion.',
+  claude: (who: string) => `You are ${who}, giving an independent second opinion to Claude, another AI coding agent that is working with the user in this repository. The user follows the exchange.`,
+  user: (who: string) => `You are ${who}. The user, who works in this repository with Claude (another AI coding agent), asks you directly for an independent opinion.`,
 }
 
 const RULES = [
@@ -2676,18 +2768,18 @@ const BRIEF_RULES = [
 ]
 
 /** A conversation's standing rules: who Codex is here and how it works, kept by its thread across rounds. */
-function consultBrief(from: 'claude' | 'user') {
-  return [ROLE[from], '', 'How you work in these conversations:', ...[...RULES, ...BRIEF_RULES].map(rule => `- ${rule}`)].join('\n')
+function consultBrief(from: 'claude' | 'user', partner: Partner = 'codex') {
+  return [ROLE[from](PARTNER_NAME[partner]), '', 'How you work in these conversations:', ...[...RULES, ...BRIEF_RULES].map(rule => `- ${rule}`)].join('\n')
 }
 
 /** A task's standing rules: the worktree, its dependencies, and checking the work before answering. */
-function taskBrief(from: 'claude' | 'user', work?: Work) {
+function taskBrief(from: 'claude' | 'user', work?: Work, partner: Partner = 'codex') {
   const asker = from === 'claude' ? 'Claude (another AI coding agent working with the user)' : 'The user'
   const deps = work?.linked?.length
     ? `The main checkout's installed dependencies are linked into this worktree (${work.linked.join(', ')}): use them, but never install, update or remove packages, since that would change the user's own copy.`
     : 'Dependencies are not installed in this worktree: do not install any. Run the checks that work without them, and say which ones could not run and why.'
   return [
-    `You are Codex. ${asker} hands you tasks to do in this repository.`,
+    `You are ${PARTNER_NAME[partner]}. ${asker} hands you tasks to do in this repository.`,
     "You work in a separate git worktree: a copy of the repository with the user's current changes already committed as its base. Your changes there come back as a diff that is reviewed before it is applied to the user's own working tree.",
     '',
     'How you work on tasks:',
@@ -2718,7 +2810,7 @@ export function evidenceName(text: string) {
  */
 function envelopeFor(c: Consult, prompt: string) {
   const isTask = c.kind === 'task'
-  const instructions = isTask ? taskBrief(c.from, c.task) : consultBrief(c.from)
+  const instructions = isTask ? taskBrief(c.from, c.task, partnerOf(c)) : consultBrief(c.from, partnerOf(c))
   const context: Record<string, ContextEntry> = {}
   if (c.round === 1 || !c.codexThread) {
     if (c.context) context.background = { value: c.context, kind: 'application' }
@@ -3075,6 +3167,7 @@ function tierFor(tier: string | undefined, model: string | undefined, inf: Info 
 }
 
 function argvFor(c: Consult, codex: string, root: string, tier?: string) {
+  if (partnerOf(c) === 'gemini') return geminiArgv(c, root)
   const isTask = c.kind === 'task'
   const schema = joinPath(root, 'schemas', `${isTask ? 'task' : c.kind === 'compare' ? 'compare' : c.kind === 'council' ? 'council' : 'reply'}.schema.json`)
   const cwd = isTask ? (c.task?.worktree ?? host.cwd) : host.cwd
@@ -3112,6 +3205,39 @@ function argvFor(c: Consult, codex: string, root: string, tier?: string) {
     '1',
     ...(c.title ? ['-Title', cut(c.title, 100)] : []),
     ...(tier && tier !== 'default' ? ['-Tier', tier] : []),
+  ]
+}
+
+/**
+ * Gemini's round through the Antigravity app (scripts/antigravity.mjs), which prints the same events as
+ * appserver.mjs. It reviews in Antigravity's research-only mode and sandbox, and has none of Codex's
+ * ask/tell tools or permission requests: Claude reaches it with notes and side questions.
+ */
+function geminiArgv(c: Consult, root: string) {
+  const isTask = c.kind === 'task'
+  const schema = joinPath(root, 'schemas', `${isTask ? 'task' : c.kind === 'compare' ? 'compare' : c.kind === 'council' ? 'council' : 'reply'}.schema.json`)
+  return [
+    'node',
+    joinPath(root, 'scripts', 'antigravity.mjs'),
+    '-Id',
+    c.id,
+    '-Cwd',
+    isTask ? (c.task?.worktree ?? host.cwd) : host.cwd,
+    '-Model',
+    c.model,
+    '-Effort',
+    c.effort,
+    '-Sandbox',
+    isTask ? 'workspace-write' : 'read-only',
+    '-Schema',
+    schema,
+    '-Inbox',
+    newInbox(c.id),
+    ...(c.round > 1 && c.codexThread ? ['-Thread', c.codexThread] : []),
+    ...(c.images?.length ? ['-Images', JSON.stringify(c.images)] : []),
+    '-Envelope',
+    '1',
+    ...(c.title ? ['-Title', cut(c.title, 100)] : []),
   ]
 }
 
@@ -3213,7 +3339,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     // A task first gets its worktree: the repository at HEAD plus the user's
     // uncommitted changes, committed as the task's base.
     if (first.kind === 'task' && !first.task?.base) {
-      await apply(c => ({ ...c, note: 'Making Codex a worktree of its own…' }))
+      await apply(c => ({ ...c, note: `Making ${nameOf(c)} a worktree of its own…` }))
       const made = await helper($, 'task.mjs', ['-Repo', host.cwd, '-Id', id], 300_000)
       if (!made.ok) throw new Error(String(made.error ?? 'Could not make a worktree for the task.'))
       await apply(c => ({
@@ -3237,7 +3363,8 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
       if (taken.problems.length) prompt += `\n\nNotes on the screenshots: ${taken.problems.join('; ')}.`
     }
     const ready = (await find($, id)) as Consult
-    let codex = await preflight($)
+    const gem = partnerOf(ready) === 'gemini'
+    let codex = gem ? (await preflightGemini($), '') : await preflight($)
     if (stopping.has(id)) throw new Error('Stopped')
     const cwd = ready.kind === 'task' ? (ready.task?.worktree as string) : host.cwd
     const events: CodexEvents = {
@@ -3252,6 +3379,11 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
           parts.map((p, i) => ({ item: `${item}:${i}`, verb: p.verb, text: p.text, at, done: false })),
           parts.flatMap(p => (p.file ? [p.file] : [])),
         )
+      },
+      stepStarted: async (item, verb, text, file) => {
+        const known: Step['verb'][] = ['Read', 'Search', 'Git', 'List', 'Run', 'Edit']
+        const v = (known as string[]).includes(verb) ? (verb as Step['verb']) : 'Read'
+        await addSteps([{ item, verb: v, text: cut(text, 200), at: Date.now(), done: false }], file && v === 'Read' ? [text] : [])
       },
       commandDone: async (item, exit, output, ms) =>
         apply(c => ({
@@ -3371,7 +3503,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     const input = envelopeFor(ready, prompt)
     outcome = await runCodex($, id, argvFor(ready, codex, $.plugin.root, tier), cwd, input, events)
     // It never started because the Codex app updated under this session (its old path is gone): find it again, once.
-    if (outcome.failure && !final && !outcome.cancelled && !(await find($, id))?.codexThread) {
+    if (!gem && outcome.failure && !final && !outcome.cancelled && !(await find($, id))?.codexThread) {
       const again = await freshCodex($, codex)
       if (again) {
         codex = again
@@ -3381,7 +3513,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     // Codex could not open its own thread again (another model provider since, or the thread is gone): the round
     // starts a fresh thread instead, told what the conversation so far was, rather than failing.
     if (outcome.kind === 'resume' && !final && !outcome.cancelled && !stopping.has(id) && ready.codexThread) {
-      const why = outcome.resume?.startsWith('modelProvider') ? "Codex's model provider changed since this conversation began" : 'Codex no longer has this conversation'
+      const why = gem ? 'Antigravity no longer has this conversation' : outcome.resume?.startsWith('modelProvider') ? "Codex's model provider changed since this conversation began" : 'Codex no longer has this conversation'
       const fresh: Consult = { ...ready, codexThread: undefined }
       await apply(c => ({
         ...c,
@@ -3392,7 +3524,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
       outcome = await runCodex($, id, argvFor(fresh, codex, $.plugin.root, tier), cwd, envelopeFor(fresh, `${recapOf(await all($), ready)}\n\n${prompt}`), events)
     }
     // A turn that failed is no answer, even when Codex had already written one that parses.
-    if (outcome.failure && !outcome.cancelled) failure = explainFailure(outcome, outcome.failure, { model: ready.model, usage: await read($, usage) })
+    if (outcome.failure && !outcome.cancelled) failure = explainFailure(outcome, outcome.failure, { model: ready.model, usage: await read($, usage), partner: partnerOf(ready) })
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err)
   }
@@ -3401,10 +3533,10 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
   const wasStopped = stopping.delete(id)
   // Notes Codex never got: it finished (or stopped) first.
   for (const s of (await find($, id))?.steers ?? []) {
-    if (s.state === 'queued' || s.state === 'sending') await setSteer($, id, s.id, { state: 'failed', error: 'Codex finished before it read this' })
+    if (s.state === 'queued' || s.state === 'sending') await setSteer($, id, s.id, { state: 'failed', error: `${nameOf(first)} finished before it read this` })
   }
   for (const q of (await find($, id))?.asides ?? []) {
-    if (q.state === 'asking') await setAside($, id, q.id, { state: 'failed', error: 'Codex finished before it answered: its result is in' })
+    if (q.state === 'asking') await setAside($, id, q.id, { state: 'failed', error: `${nameOf(first)} finished before it answered: its result is in` })
   }
   // Questions and permission requests still open went with the run: said so, not dressed up as a timeout or a "no".
   inboxes.delete(id)
@@ -3426,14 +3558,17 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
   } else if (!failure && final) {
     await finishReview($, id, parseReply(final) as Reply, finishedAt)
   } else {
-    const why = failure ?? (outcome ? explainFailure(outcome, failureOf(outcome, 'Codex finished without a reply in the expected form.'), { model: first.model, usage: await read($, usage) }) : 'Codex did not start.')
+    const why = failure ?? (outcome ? explainFailure(outcome, failureOf(outcome, `${nameOf(first)} finished without a reply in the expected form.`), { model: first.model, usage: await read($, usage), partner: partnerOf(first) }) : `${nameOf(first)} did not start.`)
     await apply(c => ({ ...c, status: 'failed', error: cut(why, 500), ...(outcome?.kind ? { errorKind: outcome.kind } : {}), finishedAt }))
   }
 
-  if (failure && (/signed out|could not be reached|Could not reach/i.test(failure) || outcome?.kind === 'unauthorized')) host.signedIn = false
+  if (partnerOf(first) === 'codex' && failure && (/signed out|could not be reached|Could not reach/i.test(failure) || outcome?.kind === 'unauthorized')) host.signedIn = false
   await persist($)
-  void refreshUsage($)
-  void noteCost($, id)
+  if (partnerOf(first) === 'gemini') void probeGemini($, true).catch(() => undefined)
+  else {
+    void refreshUsage($)
+    void noteCost($, id)
+  }
   const done = await find($, id)
   if (done) releaseRound(done.thread, done.id)
   if (done) await announce($, done)
@@ -4029,11 +4164,11 @@ function permitWords(p: Permit) {
 /** What Claude is told when Codex tells it something mid-run. */
 function toldText(c: Consult, h: Heard) {
   return [
-    `Codex, still working on ${c.thread} (“${cut(c.title, 60)}”), tells you:`,
+    say(c)`Codex, still working on ${c.thread} (“${cut(c.title, 60)}”), tells you:`,
     '',
     `“${h.text}”`,
     '',
-    `It carries on without waiting. Act on it if it changes your work; reply with ${TELL} (id "${c.thread}") only when Codex needs something from you.`,
+    say(c)`It carries on without waiting. Act on it if it changes your work; reply with ${TELL} (id "${c.thread}") only when Codex needs something from you.`,
   ].join('\n')
 }
 
@@ -4041,18 +4176,18 @@ function toldText(c: Consult, h: Heard) {
 function askText(c: Consult, a: Ask) {
   if (a.later)
     return [
-      `Codex asks you a question on ${c.thread} (“${cut(c.title, 60)}”) and carries on without waiting (ticket ${a.id}):`,
+      say(c)`Codex asks you a question on ${c.thread} (“${cut(c.title, 60)}”) and carries on without waiting (ticket ${a.id}):`,
       '',
       `“${a.question}”`,
       '',
-      `Answer when you can with ${TELL} (id "${c.thread}", question "${a.id}", text: your answer). While Codex works, the answer reaches it at its next step; if it has finished by then, your answer starts its next round. If the answer is the user's to give, ask them first.`,
+      say(c)`Answer when you can with ${TELL} (id "${c.thread}", question "${a.id}", text: your answer). While Codex works, the answer reaches it at its next step; if it has finished by then, your answer starts its next round. If the answer is the user's to give, ask them first.`,
     ].join('\n')
   return [
-    `Codex asks you a question mid-run on ${c.thread} (“${cut(c.title, 60)}”), and waits for your answer:`,
+    say(c)`Codex asks you a question mid-run on ${c.thread} (“${cut(c.title, 60)}”), and waits for your answer:`,
     '',
     `“${a.question}”`,
     '',
-    `Answer with ${TELL} (id "${c.thread}", question "${a.id}", text: your answer); Codex carries on as soon as it has it. If the answer is the user's to give, ask them first. Without an answer, Codex carries on with its own judgement after ${Math.round(ASK_WAIT_MS / 60_000)} minutes.`,
+    say(c)`Answer with ${TELL} (id "${c.thread}", question "${a.id}", text: your answer); Codex carries on as soon as it has it. If the answer is the user's to give, ask them first. Without an answer, Codex carries on with its own judgement after ${Math.round(ASK_WAIT_MS / 60_000)} minutes.`,
   ].join('\n')
 }
 
@@ -4169,19 +4304,19 @@ function steerLines(c: Consult) {
   const missed = (c.steers ?? []).filter(s => s.state === 'failed')
   const who = (s: Steer) => (s.from === 'claude' ? 'you' : 'the user')
   const lines: string[] = []
-  if (got.length) lines.push(`Notes Codex got while it worked: ${got.map(s => `${who(s)}: “${cut(s.text, 300)}”`).join('; ')}.`)
+  if (got.length) lines.push(say(c)`Notes Codex got while it worked: ${got.map(s => `${who(s)}: “${cut(s.text, 300)}”`).join('; ')}.`)
   if (missed.length) {
-    lines.push(`Notes that never reached Codex (${missed[0]?.error ?? 'it finished first'}): ${missed.map(s => `${who(s)}: “${cut(s.text, 200)}”`).join('; ')}. Check whether its result still needs them.`)
+    lines.push(say(c)`Notes that never reached Codex (${missed[0]?.error ?? 'it finished first'}): ${missed.map(s => `${who(s)}: “${cut(s.text, 200)}”`).join('; ')}. Check whether its result still needs them.`)
   }
   // Its questions you did not answer yourself.
   for (const a of c.asks ?? []) {
     if (a.by === 'claude') continue
     lines.push(
       a.answer
-        ? `Codex asked mid-run: “${cut(a.question, 200)}”; the user answered: “${cut(a.answer, 300)}”.`
+        ? say(c)`Codex asked mid-run: “${cut(a.question, 200)}”; the user answered: “${cut(a.answer, 300)}”.`
         : a.later
-          ? `Codex asked without waiting (ticket ${a.id}): “${cut(a.question, 200)}”, and finished on its own judgement: check what it assumed. The question is still open: answer it with ${TELL} (id "${c.thread}", question "${a.id}") and your answer starts its next round, or leave it if what it assumed is right.`
-          : `Codex asked mid-run: “${cut(a.question, 200)}”; no answer came in time, so it went on its own judgement: check what it assumed.`,
+          ? say(c)`Codex asked without waiting (ticket ${a.id}): “${cut(a.question, 200)}”, and finished on its own judgement: check what it assumed. The question is still open: answer it with ${TELL} (id "${c.thread}", question "${a.id}") and your answer starts its next round, or leave it if what it assumed is right.`
+          : say(c)`Codex asked mid-run: “${cut(a.question, 200)}”; no answer came in time, so it went on its own judgement: check what it assumed.`,
     )
   }
   return lines
@@ -4424,6 +4559,7 @@ export async function startRevision($: Engine, thread: string, r: { from: 'claud
     toolUseId: r.toolUseId,
     title: head.title,
     request: notes,
+    ...(last.partner ? { partner: last.partner } : {}),
     model: last.model,
     effort: last.effort,
     codexThread,
@@ -4464,6 +4600,8 @@ export type Start = {
   lens?: Lens
   scope?: { words: string; label: string; diffstat: string }
   files: string[]
+  /** Who does it: Codex unless it says Gemini. */
+  partner?: Partner
   model: string
   effort: string
   background: boolean
@@ -4493,6 +4631,7 @@ export async function startFirst($: Engine, s: Start) {
     lens: s.lens && s.lens !== 'general' ? s.lens : undefined,
     scope: s.scope?.label,
     diffstat: s.scope?.diffstat,
+    ...(s.partner === 'gemini' ? { partner: 'gemini' as const } : {}),
     model: s.model,
     effort: s.effort,
     status: 'sending',
@@ -4599,6 +4738,7 @@ export async function startReply(
     request,
     context: disputes.length ? disputes.map(d => `${d.id}: ${d.reason}`).join('\n') : undefined,
     scope: head.scope,
+    ...(last.partner ? { partner: last.partner } : {}),
     model: r.model ?? last.model,
     effort: r.effort ?? (r.kind === 'recheck' ? recheckEffort(last.effort, modelEfforts(await read($, info), r.model ?? last.model)) : last.effort),
     codexThread,
@@ -4628,15 +4768,20 @@ export async function startReply(
  * (sending, queued) is never what decides, as concurrent starts may not see
  * each other's writes yet.
  */
-const slots = new Set<string>()
-const slotQueue: { id: string; prompt: string; done: (c: Consult | undefined) => void }[] = []
+const slots = new Map<string, Partner>()
+const slotQueue: { id: string; prompt: string; partner: Partner; done: (c: Consult | undefined) => void }[] = []
+/** How many of a partner's rounds run now: each partner has MAX_RUNS of its own. */
+const busy = (p: Partner) => [...slots.values()].filter(x => x === p).length
 
 /** Runs a round in a slot: at once when one is free, else when its turn comes. Resolves when it has run. */
-export function runInSlot($: Engine, id: string, prompt: string, o: { here?: boolean } = {}): Promise<Consult | undefined> {
+export async function runInSlot($: Engine, id: string, prompt: string, o: { here?: boolean } = {}): Promise<Consult | undefined> {
+  if (slots.has(id) || slotQueue.some(q => q.id === id)) return find($, id)
+  const partner = partnerOf(await find($, id))
+  // Asked twice meanwhile: once is enough.
   if (slots.has(id) || slotQueue.some(q => q.id === id)) return find($, id)
   // A caller that waits for the result runs it in its own dispatch when a slot is free.
-  if (o.here && slots.size < MAX_RUNS && !slotQueue.length) {
-    slots.add(id)
+  if (o.here && busy(partner) < MAX_RUNS && !slotQueue.some(q => q.partner === partner)) {
+    slots.set(id, partner)
     return run($, id, prompt)
       .catch(() => undefined)
       .then(result => {
@@ -4646,14 +4791,14 @@ export function runInSlot($: Engine, id: string, prompt: string, o: { here?: boo
       })
   }
   return new Promise(done => {
-    slotQueue.push({ id, prompt, done })
+    slotQueue.push({ id, prompt, partner, done })
     drainSlots($)
   })
 }
 
-/** Whether a round asked for now would run at once (a free slot, nobody queued ahead). */
-export function slotFree() {
-  return slots.size < MAX_RUNS && !slotQueue.length
+/** Whether a round asked for now would run at once (a free slot of its partner's, nobody queued ahead). */
+export function slotFree(partner: Partner = 'codex') {
+  return busy(partner) < MAX_RUNS && !slotQueue.some(q => q.partner === partner)
 }
 
 /** A queued round that was stopped leaves the queue at once; whoever waited on it hears it ended. */
@@ -4666,9 +4811,14 @@ function dropQueued(id: string) {
 
 /** Starts what fits in the free slots, oldest first; the rest show as queued. */
 function drainSlots($: Engine) {
-  while (slots.size < MAX_RUNS && slotQueue.length) {
-    const next = slotQueue.shift() as (typeof slotQueue)[number]
-    slots.add(next.id)
+  for (let i = 0; i < slotQueue.length; ) {
+    const next = slotQueue[i] as (typeof slotQueue)[number]
+    if (busy(next.partner) >= MAX_RUNS) {
+      i++
+      continue
+    }
+    slotQueue.splice(i, 1)
+    slots.set(next.id, next.partner)
     // A timer runs Codex outside the dispatch that asked, so it outlives it.
     $.clock.after(0, () => {
       void (async () => {
@@ -4779,6 +4929,9 @@ const checking = new Set<string>()
  * process this quiet is thinking, not hung.
  */
 async function checkIn($: Engine, c: Consult) {
+  // Gemini's bridge waits on Antigravity itself and fails by itself when Antigravity goes; there is no Codex
+  // process or session log to look for.
+  if (partnerOf(c) === 'gemini') return
   checking.add(c.id)
   try {
     const pid = bridges.get(c.id)?.pid
@@ -4980,7 +5133,7 @@ export function resultText(c: Consult, list: Consult[]) {
     const text = jointText(c, list)
     if (text) return text
   }
-  const head = `Codex (${c.model}, ${c.effort} reasoning) answered conversation ${c.thread}${c.round > 1 ? `, round ${c.round} (${KIND_LABEL[c.kind].toLowerCase()})` : ''}`
+  const head = say(c)`Codex (${c.model}, ${c.effort} reasoning) answered conversation ${c.thread}${c.round > 1 ? `, round ${c.round} (${KIND_LABEL[c.kind].toLowerCase()})` : ''}`
   if (c.status === 'failed' || c.status === 'stopped') return `${head.replace('answered', 'did not answer')}: ${c.error ?? c.status}.`
   lines.push(`${head} after ${elapsed(c)}, having read ${plural(c.files.length, 'file')}.`)
   lines.push(...steerLines(c))
@@ -4989,7 +5142,7 @@ export function resultText(c: Consult, list: Consult[]) {
   if (c.answer) lines.push('', 'Answer:', c.answer)
   if (c.responses.length) {
     const titles = new Map(threadFindings(list, c.thread).map(f => [f.id, f.title]))
-    lines.push('', "Codex's responses:")
+    lines.push('', voice(c, "Codex's responses:"))
     for (const r of c.responses) lines.push(`- ${r.finding} (${titles.get(r.finding.toUpperCase()) ?? 'finding'}): ${POSITION[r.position] ?? r.position} — ${r.text}`)
   }
   if (c.findings.length) {
@@ -5011,27 +5164,27 @@ export function resultText(c: Consult, list: Consult[]) {
   if (threadOf(list, c.thread)[0]?.kind === 'plan' && c.from === 'claude') {
     lines.push(
       c.findings.length || c.responses.length
-        ? `Check each point against the code and record your view with ${TRIAGE} (consult "${c.thread}"). If you disagree with one that matters, send it back once with ${ASK} (reply_to "${c.thread}", disputes). Then revise the plan with what you agree with and present the revised plan to the user, ending with a short "Codex review" section: what Codex raised, what you changed, and what you kept and why.`
-        : 'Codex has no objections. Tell the user, and add a one-line "Codex review" note to the plan when you present it.',
+        ? say(c)`Check each point against the code and record your view with ${TRIAGE} (consult "${c.thread}"). If you disagree with one that matters, send it back once with ${ASK} (reply_to "${c.thread}", disputes). Then revise the plan with what you agree with and present the revised plan to the user, ending with a short "Codex review" section: what Codex raised, what you changed, and what you kept and why.`
+        : voice(c, 'Codex has no objections. Tell the user, and add a one-line "Codex review" note to the plan when you present it.'),
     )
     return lines.join('\n')
   }
   if (c.findings.length) {
     lines.push(
-      `Check each finding against the code yourself; Codex can be wrong. Record your view with ${TRIAGE} (consult "${c.thread}"): agree, disagree or unsure, with a short note. Fix what you agree with (and mark it fixed); when you have, ask Codex to confirm with ${ASK} (reply_to "${c.thread}", recheck: true). If you disagree with one that matters, send it back once with ${ASK} (reply_to "${c.thread}", disputes). Put the unsure ones to the user. Then tell the user the combined verdict.`,
+      say(c)`Check each finding against the code yourself; Codex can be wrong. Record your view with ${TRIAGE} (consult "${c.thread}"): agree, disagree or unsure, with a short note. Fix what you agree with (and mark it fixed); when you have, ask Codex to confirm with ${ASK} (reply_to "${c.thread}", recheck: true). If you disagree with one that matters, send it back once with ${ASK} (reply_to "${c.thread}", disputes). Put the unsure ones to the user. Then tell the user the combined verdict.`,
     )
   } else if (c.responses.length) {
     // Findings still open in the conversation (Codex's and, in a joint review, Claude's own) stay on the user's list until marked.
     const open = allFindings(list, c.thread).filter(x => x.f.state === 'open').map(x => x.f.id)
     lines.push(
       open.length
-        ? `Still open in this conversation: ${open.join(', ')}. Record each one that is now resolved as fixed (or dismissed) with ${TRIAGE} (consult "${c.thread}"), so the user's list clears; then tell the user where you and Codex landed.`
-        : `Update your view with ${TRIAGE} if it changed, then tell the user where you and Codex landed.`,
+        ? say(c)`Still open in this conversation: ${open.join(', ')}. Record each one that is now resolved as fixed (or dismissed) with ${TRIAGE} (consult "${c.thread}"), so the user's list clears; then tell the user where you and Codex landed.`
+        : say(c)`Update your view with ${TRIAGE} if it changed, then tell the user where you and Codex landed.`,
     )
   } else if (c.kind === 'question' || c.kind === 'debug') {
-    lines.push("Weigh Codex's answer against your own view and tell the user where you agree and where you differ.")
+    lines.push(voice(c, "Weigh Codex's answer against your own view and tell the user where you agree and where you differ."))
   } else {
-    lines.push('Tell the user what Codex concluded and whether you agree.')
+    lines.push(voice(c, 'Tell the user what Codex concluded and whether you agree.'))
   }
   return lines.join('\n')
 }
@@ -5040,43 +5193,43 @@ function jointText(c: Consult, list: Consult[]) {
   const t = jointTally(list, c.thread)
   const head = t.head as Consult
   const tag = `Joint review ${c.thread}`
-  if (c.status === 'failed' || c.status === 'stopped') return `${tag}: Codex did not answer (${c.error ?? c.status}). The user can retry it from its card.`
+  if (c.status === 'failed' || c.status === 'stopped') return say(c)`${tag}: Codex did not answer (${c.error ?? c.status}). The user can retry it from its card.`
   if (c.kind === 'joint') {
     if (!head.mine) {
-      return `${tag}: Codex finished its own review after ${elapsed(c)} (${plural(c.findings.length, 'finding')}, sealed). Finish your own review, then send it with ${ASK} (reply_to "${c.thread}", mine: your findings, my_take: your proposed solution). Codex's findings open once yours are in.`
+      return say(c)`${tag}: Codex finished its own review after ${elapsed(c)} (${plural(c.findings.length, 'finding')}, sealed). Finish your own review, then send it with ${ASK} (reply_to "${c.thread}", mine: your findings, my_take: your proposed solution). Codex's findings open once yours are in.`
     }
-    return `${tag}: Codex finished its own review after ${elapsed(c)}. Its findings, unsealed now that yours are in:\n${findingLines(c.findings, c)}\nCodex is now comparing them with yours; that arrives as a message.`
+    return say(c)`${tag}: Codex finished its own review after ${elapsed(c)}. Its findings, unsealed now that yours are in:\n${findingLines(c.findings, c)}\nCodex is now comparing them with yours; that arrives as a message.`
   }
   const lines: string[] = []
   if (c.kind === 'compare') {
-    lines.push(`${tag}: Codex compared notes after ${elapsed(c)}. Verdict: ${c.verdict ? VERDICT_LABEL[c.verdict] : 'none'}.`)
+    lines.push(say(c)`${tag}: Codex compared notes after ${elapsed(c)}. Verdict: ${c.verdict ? VERDICT_LABEL[c.verdict] : 'none'}.`)
     if (c.summary) lines.push(`Summary: ${c.summary}`)
     lines.push('', 'On your findings:')
     for (const f of t.mine) lines.push(`- ${f.id} ${f.title}: ${f.match ? `${MATCH[f.match.position]}${f.match.same ? ` (same as its ${f.match.same})` : ''} — ${f.match.text}` : 'no answer'}`)
   } else {
-    lines.push(`${tag}, debate round ${t.debates}: Codex answered after ${elapsed(c)}.`)
+    lines.push(say(c)`${tag}, debate round ${t.debates}: Codex answered after ${elapsed(c)}.`)
     if (c.summary) lines.push(`Summary: ${c.summary}`)
   }
   if (c.responses.length) {
     const titles = new Map([...t.theirs, ...t.mine].map(f => [f.id, f.title]))
-    lines.push('', 'Codex on the points in question:')
+    lines.push('', voice(c, 'Codex on the points in question:'))
     for (const r of c.responses) lines.push(`- ${r.finding} (${titles.get(r.finding.toUpperCase()) ?? 'finding'}): ${POSITION[r.position] ?? r.position} — ${r.text}`)
   }
   if (c.findings.length) lines.push('', 'New findings:', findingLines(c.findings))
-  if (c.answer) lines.push('', "Codex's proposed solution now:", c.answer)
+  if (c.answer) lines.push('', voice(c, "Codex's proposed solution now:"), c.answer)
   lines.push(
     '',
-    `Where it stands: both found ${t.both.length}, only you ${t.onlyClaude.length}, only Codex ${t.onlyCodex.length}; still argued: ${t.argued.join(', ') || 'nothing'}.`,
+    say(c)`Where it stands: both found ${t.both.length}, only you ${t.onlyClaude.length}, only Codex ${t.onlyCodex.length}; still argued: ${t.argued.join(', ') || 'nothing'}.`,
     '',
     'Next:',
   )
   if (t.argued.length && t.debates < JOINT_ROUNDS) {
     lines.push(
-      `Check the points still argued against the code. Record your view of Codex's findings with ${TRIAGE} (consult "${c.thread}"). Where you still disagree on something that matters (its findings or its view of yours), answer once with ${ASK} (reply_to "${c.thread}", disputes with the finding ids and your evidence). Concede where Codex is right. When nothing that matters is argued, record the agreed solution with ${TRIAGE} (agreed) and present it.`,
+      say(c)`Check the points still argued against the code. Record your view of Codex's findings with ${TRIAGE} (consult "${c.thread}"). Where you still disagree on something that matters (its findings or its view of yours), answer once with ${ASK} (reply_to "${c.thread}", disputes with the finding ids and your evidence). Concede where Codex is right. When nothing that matters is argued, record the agreed solution with ${TRIAGE} (agreed) and present it.`,
     )
   } else {
     lines.push(
-      `${t.argued.length ? `That is ${JOINT_ROUNDS} rounds; stop debating. ` : ''}Record your view of Codex's findings and the agreed solution with ${TRIAGE} (consult "${c.thread}", agreed: the solution in a few lines). Then present it to the user: what you both found, what only one of you found and how it settled, ${t.argued.length ? 'the points still open with both views, ' : ''}and the fix.`,
+      say(c)`${t.argued.length ? `That is ${JOINT_ROUNDS} rounds; stop debating. ` : ''}Record your view of Codex's findings and the agreed solution with ${TRIAGE} (consult "${c.thread}", agreed: the solution in a few lines). Then present it to the user: what you both found, what only one of you found and how it settled, ${t.argued.length ? 'the points still open with both views, ' : ''}and the fix.`,
     )
   }
   return lines.join('\n')
@@ -5084,8 +5237,8 @@ function jointText(c: Consult, list: Consult[]) {
 
 function taskText(c: Consult, fixes: Fix[] = []) {
   const work = c.task
-  if (c.status === 'failed' || c.status === 'stopped' || !work) return `Codex task ${c.thread} did not finish: ${c.error ?? c.status}.`
-  const lines = [`Codex (${c.model}, ${c.effort} reasoning) finished task ${c.thread} after ${elapsed(c)}, in its own worktree.`, ...steerLines(c)]
+  if (c.status === 'failed' || c.status === 'stopped' || !work) return say(c)`Codex task ${c.thread} did not finish: ${c.error ?? c.status}.`
+  const lines = [say(c)`Codex (${c.model}, ${c.effort} reasoning) finished task ${c.thread} after ${elapsed(c)}, in its own worktree.`, ...steerLines(c)]
   if (c.summary) lines.push(`Summary: ${c.summary}`)
   if (work.state === 'empty') {
     lines.push('It changed no files.')
@@ -5100,11 +5253,11 @@ function taskText(c: Consult, fixes: Fix[] = []) {
     '',
     'Next:',
     work.state === 'empty'
-      ? 'Tell the user Codex made no changes, and why if its notes say.'
+      ? voice(c, 'Tell the user Codex made no changes, and why if its notes say.')
       : [
-          `You check Codex's work and apply it; the user does not. Read the patch and the changed files as you would a colleague's, against the task and the code around it, then with ${APPLY} (task "${c.thread}"):`,
+          say(c)`You check Codex's work and apply it; the user does not. Read the patch and the changed files as you would a colleague's, against the task and the code around it, then with ${APPLY} (task "${c.thread}"):`,
           '- action "apply", notes: your verdict in a sentence, when it is right. Then run the checks the change needs, and fix small things yourself rather than sending them back.',
-          '- action "revise", notes: what to change (file, what is wrong, what to do), when it needs more from Codex. Pass files to take the right ones now and send only the rest back.',
+          voice(c, '- action "revise", notes: what to change (file, what is wrong, what to do), when it needs more from Codex. Pass files to take the right ones now and send only the rest back.'),
           '- action "discard", notes: why, when the approach is wrong.',
           'Then tell the user in a sentence or two what you decided.',
         ].join('\n'),
@@ -5116,25 +5269,25 @@ function taskText(c: Consult, fixes: Fix[] = []) {
 function loopReviewText(c: Consult, s: LoopState) {
   const work = c.task as Work
   const lines = [
-    `Build loop ${c.thread}, round ${s.round}: Codex finished ${s.round > 1 ? 'revising' : 'building'} in its own worktree after ${elapsed(c)}. Codex builds and you review each version, until you both agree it is done.`,
+    say(c)`Build loop ${c.thread}, round ${s.round}: Codex finished ${s.round > 1 ? 'revising' : 'building'} in its own worktree after ${elapsed(c)}. Codex builds and you review each version, until you both agree it is done.`,
     '',
     `The task: ${s.head.request}`,
   ]
   const midRun = steerLines(c)
   if (midRun.length) lines.push('', ...midRun)
-  if (c.summary) lines.push('', `Codex's summary: ${c.summary}`)
+  if (c.summary) lines.push('', say(c)`Codex's summary: ${c.summary}`)
   if (work.state === 'empty') lines.push('It changed nothing this round.')
   else {
     lines.push(`Its whole change so far: ${plural(work.files?.length ?? 0, 'file')}, +${work.added ?? 0} −${work.removed ?? 0}. Patch: ${work.patch}`)
     for (const ch of work.changes ?? []) lines.push(`- ${ch.file}: ${ch.what}`)
   }
-  if (work.tests) lines.push(`Checks Codex ran: ${work.tests}`)
-  if (work.notes) lines.push(`Codex's notes: ${work.notes}`)
+  if (work.tests) lines.push(say(c)`Checks Codex ran: ${work.tests}`)
+  if (work.notes) lines.push(say(c)`Codex's notes: ${work.notes}`)
   lines.push(`Worktree: ${work.worktree} (git -C "${work.worktree}" diff ${work.base} shows all of it).`)
   lines.push(
     '',
     `Your turn: review it as a colleague would. Read the patch and the changed files in the worktree; check it does the task, nothing more, and fits the code around it. Then, with ${APPLY} (task "${c.thread}"):`,
-    `- action "revise", notes: what to change, specific and short (file, what is wrong, what to do). Codex works them in, in the same worktree (round ${s.round + 1}).`,
+    say(c)`- action "revise", notes: what to change, specific and short (file, what is wrong, what to do). Codex works them in, in the same worktree (round ${s.round + 1}).`,
     `- action "apply", notes: your verdict in a sentence, once it is production-ready. It goes into the user's working tree; then run the checks it needs, fix small things yourself rather than sending them back, and tell the user.`,
     '- Some files right and others not: pass files with "revise" to take the right ones now and send the rest back, or with "apply" to take them and leave the rest out.',
     '- action "discard", notes: why, if the approach is wrong. Tell the user.',
@@ -5147,13 +5300,13 @@ function loopReviewText(c: Consult, s: LoopState) {
 
 /** What Claude does after Codex reviews in a build loop where Claude builds. */
 function loopNext(c: Consult, s: LoopState) {
-  const tag = `Build loop ${c.thread}: Codex's review ${s.round}`
+  const tag = say(c)`Build loop ${c.thread}: Codex's review ${s.round}`
   if (s.approved) {
-    return `${tag}. Codex approves and you built it, so you both agree: the loop is done. Fix the small things you agree with (no further review needed), record your view with ${TRIAGE} (consult "${c.thread}"), and tell the user.`
+    return say(c)`${tag}. Codex approves and you built it, so you both agree: the loop is done. Fix the small things you agree with (no further review needed), record your view with ${TRIAGE} (consult "${c.thread}"), and tell the user.`
   }
-  const next = `Check each finding against the code yourself; Codex can be wrong. Fix what you agree with and record your view with ${TRIAGE} (consult "${c.thread}", mark fixed ones fixed). Then ask Codex to check again with ${ASK} (reply_to "${c.thread}", recheck: true, and say in request which findings you disagree with and why).`
+  const next = say(c)`Check each finding against the code yourself; Codex can be wrong. Fix what you agree with and record your view with ${TRIAGE} (consult "${c.thread}", mark fixed ones fixed). Then ask Codex to check again with ${ASK} (reply_to "${c.thread}", recheck: true, and say in request which findings you disagree with and why).`
   if (checkInDue(s.round + 1)) {
-    return `${tag}, and still no approval. ${next} Before that re-check, check in with the user: say what is still open between you and Codex; pass go_ahead: true if they want to keep going.`
+    return say(c)`${tag}, and still no approval. ${next} Before that re-check, check in with the user: say what is still open between you and Codex; pass go_ahead: true if they want to keep going.`
   }
   return `${tag}. ${next}`
 }
@@ -5164,15 +5317,15 @@ async function announce($: Engine, c: Consult) {
   let toast = ''
   const council = c.kind === 'council' ? councilState(await all($), c.thread) : undefined
   if (c.status === 'stopped') toast = ''
-  else if (c.status !== 'done') toast = `Codex could not finish — ${cut(c.title, 40)}`
-  else if (council && !c.seat) toast = `Codex has scored round ${council.n} · sealed until Claude's seat is in — ${cut(c.title, 30)}`
+  else if (c.status !== 'done') toast = say(c)`Codex could not finish — ${cut(c.title, 40)}`
+  else if (council && !c.seat) toast = say(c)`Codex has scored round ${council.n} · sealed until Claude's seat is in — ${cut(c.title, 30)}`
   else if (council) toast = council.phase === 'passed' ? `The council passes · ${bothScores({ claude: c.seat?.score, codex: c.score })} — ${cut(c.title, 34)}` : `Council round ${council.n} · ${bothScores({ claude: c.seat?.score, codex: c.score })} · bar ${council.target} — ${cut(c.title, 30)}`
   else if (c.kind === 'task' && codexBuilds && loop)
-    toast = c.task?.state === 'ready' ? `Codex finished round ${loop.round} · Claude reviews it — ${cut(c.title, 30)}` : `Codex changed nothing in round ${loop.round} — ${cut(c.title, 34)}`
-  else if (c.kind === 'task') toast = c.task?.state === 'ready' ? `Codex finished the task · Claude checks it and applies it — ${cut(c.title, 32)}` : `Codex made no changes — ${cut(c.title, 40)}`
-  else if (c.kind === 'joint' && !c.mine) toast = `Codex finished its own review · ${plural(c.findings.length, 'finding')}, sealed until Claude's are in — ${cut(c.title, 30)}`
-  else if (c.kind === 'compare') toast = `Codex compared notes with Claude — ${cut(c.title, 40)}`
-  else toast = `Codex says ${c.verdict ? VERDICT_LABEL[c.verdict].toLowerCase() : 'done'}${c.findings.length ? ` · ${plural(c.findings.length, 'finding')}` : ''} — ${cut(c.title, 40)}`
+    toast = c.task?.state === 'ready' ? say(c)`Codex finished round ${loop.round} · Claude reviews it — ${cut(c.title, 30)}` : say(c)`Codex changed nothing in round ${loop.round} — ${cut(c.title, 34)}`
+  else if (c.kind === 'task') toast = c.task?.state === 'ready' ? say(c)`Codex finished the task · Claude checks it and applies it — ${cut(c.title, 32)}` : say(c)`Codex made no changes — ${cut(c.title, 40)}`
+  else if (c.kind === 'joint' && !c.mine) toast = say(c)`Codex finished its own review · ${plural(c.findings.length, 'finding')}, sealed until Claude's are in — ${cut(c.title, 30)}`
+  else if (c.kind === 'compare') toast = say(c)`Codex compared notes with Claude — ${cut(c.title, 40)}`
+  else toast = say(c)`Codex says ${c.verdict ? VERDICT_LABEL[c.verdict].toLowerCase() : 'done'}${c.findings.length ? ` · ${plural(c.findings.length, 'finding')}` : ''} — ${cut(c.title, 40)}`
   if (toast) $.ui.toast(toast, { timeoutMs: 6000 })
   // In a loop where Codex builds, each finished version is Claude's turn, whoever started it.
   const list = await all($)
@@ -5859,7 +6012,7 @@ export async function askFix($: Engine, thread: string, findingId: string) {
 
 export async function startFixes($: Engine, picked: { thread: string; finding: string }[]) {
   try {
-    await preflight($)
+    await readyFor($, partnerOf(threadOf(await all($), picked[0]?.thread ?? '')[0]))
   } catch (err) {
     $.ui.toast(message(err))
     return
@@ -5875,8 +6028,8 @@ export async function startFixes($: Engine, picked: { thread: string; finding: s
     title: cut(items.length === 1 ? `Fix ${one.f.id}: ${one.f.title}` : `Fix ${items.length} findings: ${items.map(x => x.f.title).join('; ')}`, 70),
     request: fixesBrief(items),
     files: [...new Set(items.flatMap(x => (x.f.file ? [x.f.file] : [])))],
-    model: p.model,
-    effort: p.effort,
+    // The partner that found them fixes them, from its own conversation.
+    ...picksFor(p, partnerOf(one.head)),
     background: true,
   })
   // Fixes from one conversation start from its Codex thread: Codex knows what it read and found there.
@@ -5896,7 +6049,7 @@ const TRIED = new Set<Work['state']>(['ready', 'applied', 'discarded', 'empty', 
  */
 export async function startAnother($: Engine, thread: string) {
   try {
-    await preflight($)
+    await readyFor($, partnerOf(threadOf(await all($), thread)[0]))
   } catch (err) {
     $.ui.toast(message(err))
     return
@@ -5925,6 +6078,7 @@ export async function startAnother($: Engine, thread: string) {
     request,
     context: head.context,
     files: [],
+    partner: last.partner,
     model: last.model,
     effort: last.effort,
     background: true,
@@ -5971,7 +6125,7 @@ async function userVisual($: Engine, text: string) {
     return
   }
   try {
-    await preflight($)
+    await readyFor($, partnersFor(await read($, prefs), 'visual')[0] as Partner)
   } catch (err) {
     $.ui.toast(message(err))
     return
@@ -5988,8 +6142,7 @@ async function userVisual($: Engine, text: string) {
     scope,
     lens: 'ux',
     files: [],
-    model: p.model,
-    effort: p.effort,
+    ...picksFor(p, partnersFor(p, 'visual')[0] as Partner),
     background: true,
     targets,
   })
@@ -6102,10 +6255,10 @@ function rule(columns: number | undefined) {
   return '─'.repeat(Math.max(8, Math.floor((columns ?? 60) * 0.9)))
 }
 
-function Speaker(el: Elements, from: 'claude' | 'codex' | 'user', to: 'claude' | 'codex' | 'user', note?: string) {
+function Speaker(el: Elements, from: 'claude' | Partner | 'user', to: 'claude' | Partner | 'user', note?: string) {
   const { Box, Text } = el
-  const name = { claude: 'Claude', codex: 'Codex', user: 'You' }
-  const colour = { claude: CLAUDE, codex: CODEX, user: CLAUDE }
+  const name = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', user: 'You' }
+  const colour = { claude: CLAUDE, codex: CODEX, gemini: GEMINI, user: CLAUDE }
   return (
     <Box flexDirection="row" gap={1}>
       <Text bold color={colour[from]}>
@@ -6173,11 +6326,11 @@ function PlanList(el: Elements, c: Consult) {
   if (!(c.plan_items ?? []).length) return null
   return (
     <Box flexDirection="column" marginBottom={1}>
-      <Text bold color={CODEX}>
+      <Text bold color={colourOf(c)}>
         Codex's plan
       </Text>
       {(c.plan_items ?? []).map(p => (
-        <Text dimColor={p.done} bold={p.now} color={p.now ? CODEX : undefined}>
+        <Text dimColor={p.done} bold={p.now} color={p.now ? colourOf(c) : undefined}>
           {p.done ? '✓' : p.now ? '◐' : '○'} {p.text}
         </Text>
       ))}
@@ -6245,7 +6398,7 @@ function LiveWork(el: Elements, c: Consult, columns?: number) {
   if (running && c.live?.text) {
     rows.push(
       <Box key={`live-text-${c.id}`} flexDirection="column">
-        <Text bold color={CODEX}>
+        <Text bold color={colourOf(c)}>
           Codex is writing
         </Text>
         <Text italic wrap="wrap">
@@ -6303,7 +6456,7 @@ function MidRun(el: Elements, c: Consult) {
     ...(c.steers ?? []).map(s => ({
       at: s.at,
       node: Said(el, s.from === 'claude' ? CLAUDE : YOU, `steer-${s.id}`, [
-        Speaker(el, s.from === 'claude' ? 'claude' : 'user', 'codex', `${agoShort(s.at)} · ${STEER_STATE[s.state]}`),
+        Speaker(el, s.from === 'claude' ? 'claude' : 'user', partnerOf(c), `${agoShort(s.at)} · ${STEER_STATE[s.state]}`),
         <Text wrap="wrap">{s.text}</Text>,
         s.state === 'failed' && s.error ? (
           <Text color={BAD} dimColor wrap="wrap">
@@ -6316,11 +6469,11 @@ function MidRun(el: Elements, c: Consult) {
     ...(c.asides ?? []).map(q => ({
       at: q.at,
       node: Said(el, q.from === 'claude' ? CLAUDE : YOU, `aside-${q.id}`, [
-        Speaker(el, q.from === 'claude' ? 'claude' : 'user', 'codex', `${agoShort(q.at)} · side question${q.state === 'asking' ? ' · asking…' : ''}`),
+        Speaker(el, q.from === 'claude' ? 'claude' : 'user', partnerOf(c), `${agoShort(q.at)} · side question${q.state === 'asking' ? ' · asking…' : ''}`),
         <Text wrap="wrap">{q.question}</Text>,
         q.answer ? (
           <Box flexDirection="column" marginTop={1}>
-            {Speaker(el, 'codex', q.from === 'claude' ? 'claude' : 'user', `${q.answeredAt ? `${agoShort(q.answeredAt)} · ` : ''}answered from its work so far, and carried on`)}
+            {Speaker(el, partnerOf(c), q.from === 'claude' ? 'claude' : 'user', `${q.answeredAt ? `${agoShort(q.answeredAt)} · ` : ''}answered from its work so far, and carried on`)}
             <Text wrap="wrap">{q.answer}</Text>
           </Box>
         ) : q.state === 'failed' ? (
@@ -6333,8 +6486,8 @@ function MidRun(el: Elements, c: Consult) {
     // (Not `h`: that name is the JSX factory.)
     ...(c.heard ?? []).map(m => ({
       at: m.at,
-      node: Said(el, CODEX, `heard-${m.id}`, [
-        Speaker(el, 'codex', 'claude', `${agoShort(m.at)} · told it, and carried on`),
+      node: Said(el, colourOf(c), `heard-${m.id}`, [
+        Speaker(el, partnerOf(c), 'claude', `${agoShort(m.at)} · told it, and carried on`),
         <Text wrap="wrap" italic>
           “{m.text}”
         </Text>,
@@ -6356,8 +6509,8 @@ function MidRun(el: Elements, c: Consult) {
       })),
     ...(c.asks ?? []).map(a => ({
       at: a.at,
-      node: Said(el, CODEX, `ask-${a.id}`, [
-        Speaker(el, 'codex', 'claude', `${agoShort(a.at)} · ${a.later ? (a.answer ? 'asked, and carried on' : 'asks, and carries on meanwhile') : a.state === 'waiting' && !a.answer ? 'asks, and waits for the answer' : 'asked'}`),
+      node: Said(el, colourOf(c), `ask-${a.id}`, [
+        Speaker(el, partnerOf(c), 'claude', `${agoShort(a.at)} · ${a.later ? (a.answer ? 'asked, and carried on' : 'asks, and carries on meanwhile') : a.state === 'waiting' && !a.answer ? 'asks, and waits for the answer' : 'asked'}`),
         <Text wrap="wrap" italic>
           “{a.question}”
         </Text>,
@@ -7159,7 +7312,7 @@ function threadStage(list: Consult[], c: Consult, at: number): Stage {
   const rounds = threadOf(list, c.thread)
   const head = rounds[0]
   const drawn = head?.council ? councilStage(list, c, at) : head?.kind === 'joint' ? jointStage(list, c.thread, at) : head?.loop ? loopStage(list, c, at) : consultStage(c, at, list)
-  const stage: Stage = head ? { ...drawn, tag: tagOf(head), family: familyOf(head), ref: c.round > 1 ? `${c.thread} · ${c.round}` : c.thread } : drawn
+  const stage: Stage = head ? { ...drawn, partner: partnerOf(head), tag: tagOf(head), family: familyOf(head), ref: c.round > 1 ? `${c.thread} · ${c.round}` : c.thread } : drawn
   if ((stage.phase !== 'done' && stage.phase !== 'failed') || c.id !== rounds[rounds.length - 1]?.id) return stage
   const banter = banterFor(list, c)
   return banter ? { ...stage, banter: stage.you ? { codex: banter.codex } : banter } : stage
@@ -7675,8 +7828,27 @@ export async function loadMascot($: Engine) {
   } catch {}
 }
 
+/** The partner's companion art: Gem (drawn here) for Gemini, the Codex app's own for Codex (when at hand). */
+function spritesOf(c?: { partner?: Partner } | null): Record<string, Sprite> | undefined {
+  return partnerOf(c) === 'gemini' ? geminiMascot() : mascot
+}
+
+/**
+ * A round's picture in its partner's look: for Gemini, its blue where Codex's violet was, and its name in the
+ * picture's own words. The round's title, which the person or Claude wrote, is left as it is.
+ */
+export function tint(svg: string, c?: { partner?: Partner; title?: string } | null) {
+  if (partnerOf(c) !== 'gemini') return svg
+  const keep = c?.title ? escapeXml(c.title) : ''
+  const out = svg.replace(/#8B93F8/gi, GEMINI).replace(/>([^<]*)</g, (m, text: string) => (keep && text.includes(keep) ? m : `>${text.replace(/\bCodex's\b/g, "Gemini's").replace(/\bCodex\b/g, 'Gemini')}<`))
+  return out
+}
+
+const escapeXml = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
 /** Who does what on a stage: Codex's animation (when its art is at hand) and Clawd's mood. */
 function mascotsFor(stage: Stage): { codexSprite?: Sprite; claudeMood: ClawdMood } {
+  const mascot = spritesOf(stage)
   // Codex with its hand up: the person's OK waits (Claude looks over), or a question for Claude (Claude ponders).
   if (stage.permit && (stage.phase === 'thinking' || stage.phase === 'reading')) return { codexSprite: mascot?.wave ?? mascot?.idle, claudeMood: 'watch' }
   if (stage.asking && (stage.phase === 'thinking' || stage.phase === 'reading')) return { codexSprite: mascot?.wave ?? mascot?.idle, claudeMood: 'think' }
@@ -7718,7 +7890,8 @@ function mascotsFor(stage: Stage): { codexSprite?: Sprite; claudeMood: ClawdMood
 }
 
 /** The same for a band strip; `reading` when Claude is going through Codex's work (or its own review). */
-function bandMascots(r: { phase: string; stalled?: boolean; queued?: boolean; codexDone?: boolean; claudeBusy?: boolean; reading?: boolean; kind?: string }) {
+function bandMascots(r: { phase: string; stalled?: boolean; queued?: boolean; codexDone?: boolean; claudeBusy?: boolean; reading?: boolean; kind?: string; partner?: Partner }) {
+  const mascot = spritesOf(r)
   const act = r.queued || r.codexDone ? 'idle' : r.stalled ? 'think' : r.phase === 'sending' ? 'wave' : r.phase === 'reading' || r.kind === 'task' || r.kind === 'image' ? 'work' : 'think'
   const mood: ClawdMood = r.reading ? 'read' : r.claudeBusy ? 'busy' : r.queued ? 'wait' : r.phase === 'sending' ? 'send' : r.phase === 'reading' ? 'watch' : 'wait'
   return { codexSprite: mascot?.[act] ?? mascot?.idle, claudeMood: mood }
@@ -7728,8 +7901,8 @@ function StageView(el: Elements, surface: string, stage: Stage, columns: number 
   const { Svg, Text } = el
   if (surface === 'terminal' || !Svg) {
     return (
-      <Text color={stage.stampColour ?? CODEX} bold>
-        ⬡ Codex · {stage.headline}
+      <Text color={stage.stampColour ?? colourOf(stage)} bold>
+        {stage.partner === 'gemini' ? '◆ Gemini' : '⬡ Codex'} · {stage.headline}
         {stage.sub ? ` — ${cut(stage.sub, 80)}` : ''}
       </Text>
     )
@@ -7739,7 +7912,7 @@ function StageView(el: Elements, surface: string, stage: Stage, columns: number 
   const key = `${scene}|${stage.phase}|${stage.headline}|${stage.sub ?? ''}|${stage.stamp ?? ''}|${stage.steer?.id ?? ''}`
   // Its clock counts on by itself from what it shows when the picture starts (see the band's strips).
   const clock = stage.seconds === undefined ? undefined : stage.seconds - sceneOffset(key)
-  const drawn = duetCardSvg({ ...stage, ...mascotsFor(stage), clock, steer: steerAt(stage.steer, sceneOffset(key)), still }, room)
+  const drawn = tint(duetCardSvg({ ...stage, ...mascotsFor(stage), clock, steer: steerAt(stage.steer, sceneOffset(key)), still }, room), { partner: stage.partner })
   const svg = still ? calm(drawn) : drawn
   const size = svgSize(svg) ?? { width: room, height: 200 }
   const scale = Math.max(1, Math.min(grow, room / size.width))
@@ -8106,7 +8279,7 @@ function councilBoard(list: Consult[], s: CouncilState, at: number, controls = 0
     live,
     time: live ? elapsed(s.last, at) : span(Math.max(1, Math.round(((s.last.finishedAt ?? at) - s.head.createdAt) / 1000))),
     clock: seconds,
-    codexSprite: live ? (mascot?.think ?? mascot?.idle) : s.phase === 'passed' ? (mascot?.happy ?? mascot?.idle) : s.phase === 'failed' ? (mascot?.dizzy ?? mascot?.idle) : mascot?.idle,
+    codexSprite: (pool => (live ? (pool?.think ?? pool?.idle) : s.phase === 'passed' ? (pool?.happy ?? pool?.idle) : s.phase === 'failed' ? (pool?.dizzy ?? pool?.idle) : pool?.idle))(spritesOf(s.head)),
     controls,
   }
 }
@@ -8136,7 +8309,7 @@ function CouncilBoardView(el: Elements, surface: string, list: Consult[], s: Cou
   const room = widthFor(columns)
   const key = councilScene(s, where)
   const board = councilBoard(list, s, at)
-  const drawn = councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - sceneOffset(key) }, room)
+  const drawn = tint(councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - sceneOffset(key) }, room), s.head)
   const svg = s.phase === 'passed' || s.phase === 'ended' ? settle(drawn) : drawn
   const size = svgSize(svg) ?? { width: room, height: COUNCIL_HEIGHT }
   return scenePicture(el, svg, key, councilAlt(s), Math.round(size.width))
@@ -8264,7 +8437,7 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
               Claude {scoreText(mark.claude)}
             </Text>
             <Text dimColor> · </Text>
-            <Text color={CODEX} bold>
+            <Text color={colourOf(c)} bold>
               Codex {scoreText(mark.codex)}
             </Text>
           </Text>
@@ -8276,7 +8449,7 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
       {c.between && (
         <Box flexDirection="column" paddingLeft={1}>
           {Said(el, CLAUDE, `council-between-${c.id}`, [
-            Speaker(el, 'claude', 'codex', 'between rounds'),
+            Speaker(el, 'claude', partnerOf(c), 'between rounds'),
             c.between.fixed.length > 0 && <Text wrap="wrap">Fixed: {c.between.fixed.map(id => `${id}${titleOf(id) ? ` (${cut(titleOf(id) as string, 40)})` : ''}`).join(', ')}</Text>,
             c.between.declined.length > 0 && <Text wrap="wrap">Declined: {c.between.declined.map(d => `${d.id} — ${cut(d.reason, 90)}`).join('; ')}</Text>,
             c.between.changes && <Text dimColor wrap="wrap">{cut(c.between.changes, 400)}</Text>,
@@ -8305,15 +8478,15 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
       {c.status === 'done' && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
           {codexShown ? (
-            Said(el, CODEX, `council-codex-${c.id}`, [
-              Speaker(el, 'codex', 'user', `${outOf10(c.score)}${!mark.revealed ? ' · peeked (Claude has not seen it)' : ''}`),
+            Said(el, colourOf(c), `council-codex-${c.id}`, [
+              Speaker(el, partnerOf(c), 'user', `${outOf10(c.score)}${!mark.revealed ? ' · peeked (Claude has not seen it)' : ''}`),
               c.summary && <Text wrap="wrap">{c.summary}</Text>,
               c.gap && <Text dimColor wrap="wrap">To reach {s.target}: {c.gap}</Text>,
               Responses(el, c, true),
             ])
           ) : (
             <Box flexDirection="row" gap={1} alignItems="center">
-              <Text color={CODEX}>⬡ Codex has scored · sealed until Claude's seat is in</Text>
+              <Text color={colourOf(c)}>{voice(c, "⬡ Codex has scored · sealed until Claude's seat is in")}</Text>
               <Button key={`council-peek-${c.id}`} plain dimColor label="Peek" onPress={() => void toggleIn($, 'open', `peek:${c.id}`)} />
             </Box>
           )}
@@ -8423,7 +8596,7 @@ export async function councilCard($: Engine, e: any, next: (e: any) => Promise<a
     const revealed = s.board[i]?.revealed
     return (
       <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-        {Speaker(el, 'claude', 'codex', `its seat · council ${thread}, round ${i + 1}`)}
+        {Speaker(el, 'claude', partnerOf(s.head), `its seat · council ${thread}, round ${i + 1}`)}
         <Text bold color={CLAUDE}>
           {Number.isFinite(Number(input.score)) ? `${scoreText(clampScore(input.score))}/10` : ''}
         </Text>
@@ -8475,7 +8648,7 @@ export async function councilCard($: Engine, e: any, next: (e: any) => Promise<a
       {CouncilBoardView(el, e.surface, list, s, e.viewport?.columns, `card:${c.id}`, at)}
       {looked && <Box paddingLeft={1}>{looked as any}</Box>}
       <Box flexDirection="column" paddingLeft={1} marginTop={1}>
-        {Speaker(el, c.from === 'claude' ? 'claude' : 'user', 'codex', `${i === 0 ? `Council · bar ${s.target}/10 · up to ${plural(s.spec.rounds, 'round')}` : `Council round ${i + 1}`} · ${c.thread}`)}
+        {Speaker(el, c.from === 'claude' ? 'claude' : 'user', partnerOf(c), `${i === 0 ? `Council · bar ${s.target}/10 · up to ${plural(s.spec.rounds, 'round')}` : `Council round ${i + 1}`} · ${c.thread}`)}
         <Box paddingLeft={2}>
           <Text wrap="wrap">{i === 0 ? cut(c.request, 360) : c.between ? `Fixed ${c.between.fixed.length}${c.between.declined.length ? `, declined ${c.between.declined.length}` : ''}; scoring again as it stands.` : c.request}</Text>
         </Box>
@@ -8577,7 +8750,7 @@ function mineCard(el: Elements, list: Consult[], thread: string, count: number) 
   const head = threadOf(list, thread)[0]
   return (
     <Box flexDirection="row" gap={1} flexWrap="wrap">
-      {Speaker(el, 'claude', 'codex', `my own review for ${thread} · ${plural(count, 'finding')}`)}
+      {Speaker(el, 'claude', partnerOf(head), `my own review for ${thread} · ${plural(count, 'finding')}`)}
       <Text dimColor>{head && head.status !== 'done' ? '· sealed until Codex is done too' : '· comparing notes'}</Text>
     </Box>
   )
@@ -8614,8 +8787,8 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
     return (
       <Box flexDirection="row" gap={1} alignItems="center">
         {Chip(el, e.surface, chipKind(joint && head.agreed ? { ...c, verdict: 'approve' } : c), 16)}
-        <Text bold color={CODEX}>
-          Codex
+        <Text bold color={colourOf(c)}>
+          {nameOf(c)}
         </Text>
         <Text bold color={familyColour(familyOf(head))}>
           {familyOf(head) === 'build' ? '</> ' : ''}
@@ -8657,7 +8830,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
     <Box flexDirection="column">
       {StageView(el, e.surface, stage, e.viewport?.columns, `Claude and Codex: ${STATUS_TEXT[(running ?? c).status]}`, 1.2, `card:${c.id}`, true)}
       <Box flexDirection="column" paddingLeft={1} marginTop={1}>
-        {Speaker(el, asker, 'codex', `${KIND_LABEL[c.kind]} · ${c.thread}${c.round > 1 ? ` round ${c.round}` : ''}${lens}`)}
+        {Speaker(el, asker, partnerOf(c), `${KIND_LABEL[c.kind]} · ${c.thread}${c.round > 1 ? ` round ${c.round}` : ''}${lens}`)}
         <Box paddingLeft={2}>
           <Text wrap="wrap">{c.round > 1 ? c.request : cut(c.request, 360)}</Text>
         </Box>
@@ -8714,7 +8887,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
 
       {!hub && c.status === 'done' && c.kind === 'task' && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
-          {Speaker(el, 'codex', asker, TASK_STAMP[c.task?.state ?? 'ready'].label)}
+          {Speaker(el, partnerOf(c), asker, TASK_STAMP[c.task?.state ?? 'ready'].label)}
           {c.summary && <Text wrap="wrap">{c.summary}</Text>}
           {ClashLine(el, c)}
           {TaskWork($, el, list, c, false, v.showActivity === `diff:${c.id}`, v.open ?? [])}
@@ -8723,7 +8896,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
 
       {!hub && c.status === 'done' && c.kind !== 'task' && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
-          {Speaker(el, 'codex', asker, c.verdict ? VERDICT_LABEL[c.verdict] : undefined)}
+          {Speaker(el, partnerOf(c), asker, c.verdict ? VERDICT_LABEL[c.verdict] : undefined)}
           {c.summary && <Text wrap="wrap">{c.summary}</Text>}
           {c.answer && (Markdown ? <Markdown text={cut(c.answer, 6000)} /> : <Text wrap="wrap">{cut(c.answer, 6000)}</Text>)}
           {Responses(el, c, false)}
@@ -8908,7 +9081,7 @@ export async function peekCard($: Engine, e: any, next: (e: any) => Promise<any>
       </Box>
       {q?.answer && (
         <Box flexDirection="column" marginTop={1}>
-          {Speaker(el, 'codex', 'claude', 'from its work so far, and carried on')}
+          {Speaker(el, partnerOf(c), 'claude', 'from its work so far, and carried on')}
           <Box paddingLeft={2}>
             <Text wrap="wrap">{cut(q.answer, 1500)}</Text>
           </Box>
@@ -9051,7 +9224,7 @@ export async function applyCard($: Engine, e: any, next: (e: any) => Promise<any
   const applying = input.action !== 'discard'
   return (
     <Box flexDirection="row" gap={1}>
-      {Speaker(el, 'claude', 'codex', `${applying ? 'applying' : 'discarding'} task ${c.thread}`)}
+      {Speaker(el, 'claude', partnerOf(c), `${applying ? 'applying' : 'discarding'} task ${c.thread}`)}
       <Text color={c.task.state === 'applied' ? GOOD : c.task.state === 'conflict' ? BAD : undefined} dimColor={c.task.state === 'discarded'}>
         {c.task.state === 'applied' ? `✓ applied · ${plural(c.task.files?.length ?? 0, 'file')} · +${c.task.added ?? 0} −${c.task.removed ?? 0}` : c.task.state}
       </Text>
@@ -9263,9 +9436,9 @@ function bandRow(list: Consult[], c: Consult, at: number): BandRow {
     permit: stage.permit,
     tickets: ticketsOf(c).length || undefined,
     nextUp: nextUpOf(list, c.thread).length || undefined,
-    ...bandMascots({ phase: c.status === 'queued' || c.status === 'sending' ? 'sending' : c.status === 'reading' ? 'reading' : 'thinking', stalled: c.stalled, queued: c.status === 'queued', kind: c.kind }),
+    ...bandMascots({ partner: c.partner, phase: c.status === 'queued' || c.status === 'sending' ? 'sending' : c.status === 'reading' ? 'reading' : 'thinking', stalled: c.stalled, queued: c.status === 'queued', kind: c.kind }),
     // Codex's hand up; on a slim strip Clawd looks over (its thinking needs the hero's room).
-    ...(question || permit ? { codexSprite: mascot?.wave ?? mascot?.idle, claudeMood: 'watch' as ClawdMood } : {}),
+    ...(question || permit ? { codexSprite: spritesOf(c)?.wave ?? spritesOf(c)?.idle, claudeMood: 'watch' as ClawdMood } : {}),
   }
 }
 
@@ -9292,7 +9465,7 @@ function bandHero(list: Consult[], c: Consult, at: number): BandHero {
     claudeBusy: joint && !head.mine,
     exchange: joint && (c.kind === 'compare' || c.kind === 'reply'),
     mail: stage.mail,
-    ...bandMascots({ phase: c.status === 'reading' ? 'reading' : c.status === 'queued' || c.status === 'sending' ? 'sending' : 'thinking', stalled: c.stalled, queued: c.status === 'queued', claudeBusy: joint && !head.mine, reading: joint && !head.mine, kind: c.kind }),
+    ...bandMascots({ partner: c.partner, phase: c.status === 'reading' ? 'reading' : c.status === 'queued' || c.status === 'sending' ? 'sending' : 'thinking', stalled: c.stalled, queued: c.status === 'queued', claudeBusy: joint && !head.mine, reading: joint && !head.mine, kind: c.kind }),
     // Waiting on the person: Codex's hand up, Clawd looking over. A question for Claude: Clawd ponders the answer.
     ...(row.permit ? { codexSprite: row.codexSprite, claudeMood: 'watch' as ClawdMood } : row.asking ? { codexSprite: row.codexSprite, claudeMood: 'think' as ClawdMood } : {}),
   }
@@ -9319,7 +9492,7 @@ function bandWaiting(list: Consult[], head: Consult): BandHero {
     codexDone: true,
     timeLabel: 'Codex took',
     turn: 'claude',
-    ...bandMascots({ phase: 'thinking', codexDone: true, claudeBusy: true, reading: true }),
+    ...bandMascots({ partner: head.partner, phase: 'thinking', codexDone: true, claudeBusy: true, reading: true }),
   }
 }
 
@@ -9349,7 +9522,7 @@ function bandTaskWaiting(list: Consult[], c: Consult): BandHero & { beads: Bead[
     timeLabel: 'Codex took',
     turn: 'claude',
     toward: 'claude',
-    ...bandMascots({ phase: 'thinking', codexDone: true, claudeBusy: true, reading: c.handoff !== 'pending' }),
+    ...bandMascots({ partner: c.partner, phase: 'thinking', codexDone: true, claudeBusy: true, reading: c.handoff !== 'pending' }),
   }
 }
 
@@ -9382,7 +9555,7 @@ function bandLoopWaiting(c: Consult, s: LoopState): BandHero {
     // Codex's version on its way to Claude, whose move it is now.
     turn: 'claude',
     toward: 'claude',
-    ...bandMascots({ phase: 'thinking', codexDone: true, claudeBusy: true, reading: codexBuilds && c.handoff !== 'pending' }),
+    ...bandMascots({ partner: c.partner, phase: 'thinking', codexDone: true, claudeBusy: true, reading: codexBuilds && c.handoff !== 'pending' }),
   }
 }
 
@@ -9608,6 +9781,7 @@ function banterFor(list: Consult[], c: Consult): Banter | undefined {
 /** How the pair looks as a round lands: Codex's animation and Clawd's mood, by outcome. */
 function landingMascots(list: Consult[], c: Consult): { codexSprite?: Sprite; claudeMood: ClawdMood } {
   const head = threadOf(list, c.thread)[0] ?? c
+  const mascot = spritesOf(c)
   const pick = (act: string, mood: ClawdMood) => ({ codexSprite: mascot?.[act] ?? mascot?.idle, claudeMood: mood })
   if (c.status === 'failed') return pick('dizzy', 'sad')
   if (c.kind === 'task' && c.task) {
@@ -9859,11 +10033,14 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     // now, less how long that picture has been up (drawn again, its animations move on by that).
     let folded = false
     // `answers`: what the person is asked (a permission), drawn in the middle of the strip, under the question.
-    const strip = (key: string, alt: string, draw: (since: number) => string, given: unknown, answers?: unknown[] | null, hero = false) => {
+    const strip = (key: string, given_alt: string, draw: (since: number) => string, given: unknown, answers?: unknown[] | null, hero = false) => {
       const buttons = folded ? given : [...(given as unknown[]), <Button key="band-fold" plain dimColor label="▴" onPress={() => setSmall(true)} />]
       folded = true
+      const ownId = /([A-Z0-9]{4}(?:-\d+)?)$/.exec(key)?.[1]
+      const owner = ownId ? list.find(x => x.id === ownId) : undefined
+      const alt = voice(owner, given_alt)
       const scene = `${key}|${alt}`
-      const svg = draw(sceneOffset(scene))
+      const svg = tint(draw(sceneOffset(scene)), owner)
       const size = svgSize(svg) ?? { width: W, height: BAND_ROW_HEIGHT }
       return (
         <Box key={key} position="relative" alignSelf="flex-start">
@@ -10322,6 +10499,29 @@ const PAIR_WORDS: Record<PairState, string> = { idle: 'idle', working: 'at work'
 /** How long nothing has to happen before Clawd dozes off in the header. */
 const DOZE_MS = 3 * 60 * 60_000
 
+/** Gemini's line in the pane: whether Antigravity runs, its plan, and how much of its Gemini quota is used. */
+function GeminiFacts(el: Elements, gem: GeminiInfo | null) {
+  const { Text } = el
+  if (!gem) return <Text dimColor>not checked yet</Text>
+  if (!gem.running) return <Text color={WARN}>{gem.installed === false ? 'needs the Antigravity app' : 'open Antigravity to use it'}</Text>
+  if (!gem.signedIn) return <Text color={WARN}>sign in to Antigravity</Text>
+  const now = Date.now() / 1000
+  const buckets = (gem.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets)
+  const used = buckets
+    .filter(b => typeof b.left === 'number')
+    .map(b => {
+      const pct = Math.round((1 - (b.left as number)) * 100)
+      const name = b.id.includes('argon') ? 'Argon week' : b.window === '5h' ? '5-hour' : b.window === 'weekly' ? 'week' : b.window
+      return { pct, words: `${name} ${pct}%${b.resetsAt && b.resetsAt > now && pct >= 50 ? ` (resets in ${span(b.resetsAt - now)})` : ''}` }
+    })
+  const top = Math.max(0, ...used.map(x => x.pct))
+  return (
+    <Text color={top >= 90 ? BAD : top >= 75 ? WARN : undefined}>
+      {[gem.plan ? `${gem.plan} plan` : '', used.length ? `used: ${used.map(x => x.words).join(' · ')}` : '', gem.version ? `Antigravity ${gem.version}` : ''].filter(Boolean).join(' · ')}
+    </Text>
+  )
+}
+
 function Board(
   $: Engine,
   el: Elements,
@@ -10338,8 +10538,14 @@ function Board(
   columns?: number,
   /** The person pressed the free usage reset: it waits for their confirm. */
   resetAsk = false,
+  /** Antigravity's state for Gemini: its models and quota. */
+  gem: GeminiInfo | null = null,
 ) {
   const { Svg, Text, Box, Select, Button } = el
+  // Gemini's models as Antigravity offers them, and the efforts the chosen one comes in.
+  const gemModels = gem?.models ?? []
+  const gemModel = p.geminiModel || GEMINI_DEFAULT.model
+  const gemEfforts = gemModels.find(m => m.id === gemModel)?.efforts?.length ? (gemModels.find(m => m.id === gemModel)?.efforts as string[]) : ['low', 'medium', 'high']
   // The models Codex offers, as it says (else the mod's own list), and what the chosen one supports.
   const offered = inf?.models?.length ? inf.models : null
   const chosen = offered?.find(m => m.id === p.model)
@@ -10457,6 +10663,40 @@ function Board(
           )}
         </Box>
       )}
+      {Select && (
+        <Box flexDirection="row" gap={2} flexWrap="wrap">
+          <Select
+            key="pref-partner"
+            label="Who"
+            value={p.partner ?? 'codex'}
+            options={[
+              { value: 'codex', label: 'Codex, unless asked' },
+              { value: 'gemini', label: 'Gemini, unless asked' },
+              { value: 'both', label: 'Both, where it fits' },
+            ]}
+            onSelect={(value: string) => void update($, prefs, x => ({ ...x, partner: value as Prefs['partner'] })).then(() => persistPrefs($))}
+          />
+          <Select
+            key="pref-gemini-model"
+            label="Gemini"
+            value={gemModel}
+            options={[...new Set([gemModel, ...gemModels.map(m => m.id)])].map(m => ({ value: m, label: gemModels.find(x => x.id === m)?.name ?? codexName(m) }))}
+            onSelect={(value: string) =>
+              void update($, prefs, x => {
+                const efforts = gemModels.find(m => m.id === value)?.efforts ?? []
+                return { ...x, geminiModel: value, ...(efforts.length && !efforts.includes(x.geminiEffort ?? '') ? { geminiEffort: efforts.includes('high') ? 'high' : (efforts[0] as string) } : {}) }
+              }).then(() => persistPrefs($))
+            }
+          />
+          <Select
+            key="pref-gemini-effort"
+            label="Effort"
+            value={p.geminiEffort || GEMINI_DEFAULT.effort}
+            options={[...new Set([p.geminiEffort || GEMINI_DEFAULT.effort, ...gemEfforts])].map(x => ({ value: x, label: x }))}
+            onSelect={(value: string) => void update($, prefs, x => ({ ...x, geminiEffort: value })).then(() => persistPrefs($))}
+          />
+        </Box>
+      )}
       {pictures && (
         <Svg
           source={gaugePicture(usageCardSvg(
@@ -10551,6 +10791,13 @@ function Board(
           )}
         {applied > 0 && fact('Tasks', `${applied} applied`)}
         {inf?.version && fact('Codex', `${inf.version}${inf.account?.plan ? ` · ${inf.account.plan} plan` : ''}${inf.account?.workspace ? ` · ${inf.account.workspace}` : ''}`)}
+        {fact(
+          'Gemini',
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            {GeminiFacts(el, gem)}
+            <Button key="refresh-gemini" plain dimColor label="↻" onPress={() => void probeGemini($, true)} />
+          </Box>,
+        )}
         {fact(
           'Reading',
           <Box flexDirection="row" gap={1}>
@@ -11240,13 +11487,15 @@ function ThreadList($: Engine, el: Elements, surface: string, list: Consult[], t
 }
 async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: string, extra: { scope?: string; lens?: Lens; loop?: Loop } = {}) {
   await ensureCwd($)
+  const p = await read($, prefs)
+  // A build loop has one builder: the default partner alone.
+  const who = extra.loop ? partnersFor(p, kind).slice(0, 1) : partnersFor(p, kind)
   try {
-    await preflight($)
+    for (const partner of who) await readyFor($, partner)
   } catch (err) {
     $.ui.toast(message(err))
     return
   }
-  const p = await read($, prefs)
   const scopeName = extra.scope ?? (kind === 'review' ? 'uncommitted' : 'none')
   const files = scopeName === 'session' ? await sessionFiles($) : []
   const scope = kind === 'review' ? await describeScope($, scopeName, 'main', 'HEAD', files) : undefined
@@ -11275,12 +11524,18 @@ async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: 
     scope,
     lens: kind === 'review' ? (extra.lens ?? p.lens) : undefined,
     files,
-    model: p.model,
-    effort: p.effort,
+    ...picksFor(p, who[0] as Partner),
     background: true,
     loop: extra.loop,
   })
   launch($, consult.id, prompt)
+  // Both: the same request to the other partner, side by side.
+  if (who[1]) {
+    const other = await startFirst($, { kind, from: 'user', title, request, scope, lens: kind === 'review' ? (extra.lens ?? p.lens) : undefined, files, ...picksFor(p, who[1]), background: true })
+    await patch($, consult.id, c => ({ ...c, twin: other.consult.thread }))
+    await patch($, other.consult.id, c => ({ ...c, twin: consult.thread }))
+    launch($, other.consult.id, other.prompt)
+  }
   await setView($, { tab: kind === 'task' ? 'tasks' : 'talk', thread: consult.thread, showActivity: '', showBrief: '', start: '', draft: '' })
 }
 
@@ -12260,8 +12515,8 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
 
             {c.status === 'done' && c.kind === 'task' && (
               <Box flexDirection="column" marginTop={1}>
-                {Said(el, CODEX, `said-task-${c.id}`, [
-                  Speaker(el, 'codex', asker, TASK_STAMP[c.task?.state ?? 'ready'].label),
+                {Said(el, colourOf(c), `said-task-${c.id}`, [
+                  Speaker(el, partnerOf(c), asker, TASK_STAMP[c.task?.state ?? 'ready'].label),
                   c.summary && <Text wrap="wrap">{c.summary}</Text>,
                   TaskWork($, el, list, c, true, v.showActivity === `diff:${c.id}`, v.open ?? []),
                 ])}
@@ -12274,10 +12529,10 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
             )}
             {c.status === 'done' && c.kind !== 'task' && !(joint && c.kind === 'joint' && !head.mine && !opened.includes(`peek:${thread}`)) && (
               <Box flexDirection="column" marginTop={1}>
-                {Said(el, CODEX, `said-answer-${c.id}`, [
+                {Said(el, colourOf(c), `said-answer-${c.id}`, [
                   <Box flexDirection="row" gap={1}>
                     {Chip(el, surface, chipKind(c), 16)}
-                    {Speaker(el, 'codex', asker, c.verdict ? VERDICT_LABEL[c.verdict] : undefined)}
+                    {Speaker(el, partnerOf(c), asker, c.verdict ? VERDICT_LABEL[c.verdict] : undefined)}
                   </Box>,
                   c.summary && <Text wrap="wrap">{c.summary}</Text>,
                   c.answer && (Markdown ? <Markdown text={cut(c.answer, 9500)} /> : <Text wrap="wrap">{c.answer}</Text>),
@@ -12812,7 +13067,7 @@ async function drawPane($: Engine, e: any) {
   const shownPictures = picsMixed && v.scope !== 'all' ? pics.filter(it => it.chat === thisChat()).length : pics.length
   return (
     <Box flexDirection="column" gap={1}>
-      {Board($, el, e.surface, list, pics, u, p, wt, await read($, poke), await read($, info), scoped([...talkThreads, ...taskThreads]), columns, v.resetAsk === true)}
+      {Board($, el, e.surface, list, pics, u, p, wt, await read($, poke), await read($, info), scoped([...talkThreads, ...taskThreads]), columns, v.resetAsk === true, await read($, gemini))}
       {Tabs($, el, v.tab, { talk: scoped(talkThreads).length, tasks: scoped(taskThreads).length, findings: shownFindings, images: shownPictures }, columns, { findings: shownHigh > 0 }, {
         talk: runningTalk.filter(t => scoped(talkThreads).includes(t)).length ? `${runningTalk.filter(t => scoped(talkThreads).includes(t)).length} live` : 'threads',
         tasks: (() => {
@@ -12937,8 +13192,7 @@ async function userPlanReview($: Engine, source: string) {
     request: 'Review this plan or brief before it is built: will it work in this codebase, what does it miss, what does it risk, and is there a simpler way?',
     plan: text,
     files: [],
-    model: p.model,
-    effort: p.effort,
+    ...picksFor(p, partnersFor(p, 'plan')[0] as Partner),
     background: true,
     planFile: file,
   })
@@ -12947,14 +13201,60 @@ async function userPlanReview($: Engine, source: string) {
 }
 
 /** Why not to start Codex now, if there is a reason: it is missing or signed out, or the quota is nearly gone. */
-async function guard($: Engine, goAhead: boolean) {
+async function guard($: Engine, goAhead: boolean, partners: Partner[] = ['codex']) {
   try {
-    await preflight($)
+    for (const p of partners) {
+      if (p === 'gemini') await preflightGemini($)
+      else await preflight($)
+    }
   } catch (err) {
     return message(err)
   }
-  const warn = goAhead ? undefined : await usageWarning($)
+  const warn = goAhead ? undefined : partners.includes('codex') ? ((await usageWarning($)) ?? (partners.includes('gemini') ? await geminiWarning($) : undefined)) : await geminiWarning($)
   return warn ? `${warn}. Tell the user and ask whether to go ahead; if they say yes, call again with go_ahead: true.` : undefined
+}
+
+/** A warning when Gemini's quota in Antigravity (its Gemini models' 5-hour or weekly limit) is 90% used or more. */
+export async function geminiWarning($: Engine) {
+  const g = await read($, gemini)
+  const buckets = (g?.usage?.groups ?? []).filter(x => /gemini/i.test(x.name)).flatMap(x => x.buckets)
+  const low = buckets.filter(b => typeof b.left === 'number').sort((x, y) => (x.left as number) - (y.left as number))[0]
+  return low && (low.left as number) <= 0.1 ? `Gemini's ${low.window === '5h' ? '5-hour' : low.window} quota in Antigravity is ${Math.round((1 - (low.left as number)) * 100)}% used` : undefined
+}
+
+/**
+ * Lines the mod writes about a round, in its partner's name: "Codex" in them reads "Gemini" for Gemini's.
+ * Only for the mod's own words: never for what a partner or the user wrote, which may name Codex itself.
+ */
+export function voice(c: { partner?: Partner } | null | undefined, text: string) {
+  return partnerOf(c) === 'gemini' ? text.replace(/\bCodex's\b/g, "Gemini's").replace(/\bCodex\b/g, 'Gemini') : text
+}
+
+/** A template tag for the mod's own words about a round: its text in the partner's name, its values as they are. */
+export const say =
+  (c: { partner?: Partner } | null | undefined) =>
+  (strings: TemplateStringsArray, ...values: unknown[]) =>
+    strings.reduce((out, part, i) => out + voice(c, part) + (i < values.length ? String(values[i]) : ''), '')
+
+/** What the tools that start work say about the two partners. */
+const PARTNERS_WORDS =
+  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app, which must be open). partner picks one: "codex", "gemini", or "both" (reviews, plans, questions, debugging and visual reviews: one conversation each, side by side; their answers come as separate messages, to weigh together). Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
+const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for joint reviews, build loops or jobs). Default: the user's default partner."
+const MODEL_PARAM =
+  "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."
+
+/** Who a tool call wants: the partner it names, else the one its model belongs to, else the person's default. */
+function wantedPartner(asked: unknown, model: unknown, p: Prefs): Partner | 'both' {
+  const a = String(asked ?? '').trim().toLowerCase()
+  if (a === 'codex' || a === 'gemini' || a === 'both') return a
+  return partnerOfModel(String(model ?? '')) ?? p.partner ?? 'codex'
+}
+
+/** The model and effort for a partner's round: Claude's pick when it is that partner's, else the person's. */
+function modelFor(p: Prefs, partner: Partner, model?: string, effort?: string) {
+  const picks = picksFor(p, partner)
+  const m = model?.trim()
+  return { partner, model: m && partnerOfModel(m) === partner ? m : picks.model, effort: effort?.trim() || picks.effort }
 }
 
 /** The keys of the pane's Inputs and Selects. */
@@ -13072,8 +13372,9 @@ export const register: Register = (on, options) => {
     )
 
     await loadStyles($)
-    // Codex's version, account and models for the pane, without holding up the start.
+    // Codex's version, account and models for the pane, without holding up the start; Antigravity's too, for Gemini.
     void preflight($).catch(() => undefined)
+    void probeGemini($, true).catch(() => undefined)
 
     const p = await read($, prefs)
     // Each tool on its own: one the app refuses stops neither the others nor the rest of the start,
@@ -13096,7 +13397,8 @@ export const register: Register = (on, options) => {
     await offer({
       name: 'ask',
       description:
-        "Start a conversation with Codex (OpenAI's coding agent, on the user's Codex subscription): a review, a plan check, a question, a bug hunt, or anything else the user wants Codex's own eyes and tools on. Use it only when the user asks for Codex, in whatever words; never on your own initiative.\n\n" +
+        "Start a conversation with Codex (OpenAI's coding agent, on the user's Codex subscription) or Gemini (Google's, through the Antigravity app on the user's Google plan), or both at once: a review, a plan check, a question, a bug hunt, or anything else the user wants their own eyes and tools on. Use it only when the user asks for Codex, GPT, Gemini or Antigravity, in whatever words; never on your own initiative.\n\n" +
+        `${PARTNERS_WORDS}\n\n` +
         'Pick by what the user means, not the words they use:\n' +
         '- check, review, look over, a second opinion on code: kind "review", scope by what they point at (uncommitted, the default; session, what you changed in this chat; branch; commit; files).\n' +
         '- how a page or screen looks: kind "visual" with url, and before_url to compare.\n' +
@@ -13110,13 +13412,18 @@ export const register: Register = (on, options) => {
         `- work on it together, split it between you: start a job with new_job, then hand Codex parts with ${TASK} and have it review yours, each with job.\n\n` +
         "In a conversation Codex can't change the user's files (its shell is read-only there), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
         `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}; to ask how it is going without steering it, ${PEEK}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
-        `The user's picks: ${p.model}, ${p.effort} reasoning. A run takes minutes and uses the user's Codex quota; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
+        `The user's picks: Codex ${p.model}, ${p.effort} reasoning; Gemini ${p.geminiModel || GEMINI_DEFAULT.model}, ${p.geminiEffort || GEMINI_DEFAULT.effort}; default partner ${p.partner ?? 'codex'}. A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
         'Continue a conversation with reply_to (Codex keeps its context): your disputes after triage, a follow-up, or recheck: true after you fixed findings. Treat its findings as a colleague\'s: verify before you act. ' +
         'A plan review: leave plan empty to send the latest plan file; afterwards weigh each point, revise, and present the revised plan with a short "Codex review" section. A joint review: do your own review while Codex does its own, send yours with reply_to and mine, then compare and debate to one solution.',
       inputSchema: {
         type: 'object',
         properties: {
           request: { type: 'string', description: 'What you want from Codex, in your own words, as to a senior colleague: what to look at and what you are worried about.' },
+          partner: {
+            type: 'string',
+            enum: ['codex', 'gemini', 'both'],
+            description: PARTNER_PARAM,
+          },
           kind: {
             type: 'string',
             enum: ['review', 'plan', 'question', 'debug', 'joint', 'visual'],
@@ -13177,9 +13484,9 @@ export const register: Register = (on, options) => {
           },
           job: { type: 'string', description: JOB_PARAM },
           new_job: { type: 'string', description: NEW_JOB_PARAM },
-          model: { type: 'string', description: "Codex model. Default: the user's pick." },
-          effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], description: "Reasoning effort. Default: the user's pick; a recheck goes a step lighter than its conversation, never below medium." },
-          wait: { type: 'boolean', description: 'Block until Codex answers (minutes). Default false: its answer comes as a message.' },
+          model: { type: 'string', description: MODEL_PARAM },
+          effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], description: "Reasoning effort. Default: the user's pick; a recheck goes a step lighter than its conversation, never below medium. Gemini goes up to xhigh." },
+          wait: { type: 'boolean', description: 'Block until Codex answers (minutes). Default false: its answer comes as a message. Never with partner both.' },
         },
         required: ['request'],
       },
@@ -13188,13 +13495,14 @@ export const register: Register = (on, options) => {
     await offer({
       name: 'task',
       description:
-        "Hand Codex a piece of work to do itself, in a git worktree of its own: a copy of the repository with the user's current changes, so nothing touches the user's files until its diff is applied. " +
+        "Hand Codex (or Gemini, with partner gemini) a piece of work to do itself, in a git worktree of its own: a copy of the repository with the user's current changes, so nothing touches the user's files until its diff is applied. Below, Codex means whichever partner does it. " +
         `Use it only when the user asks Codex to make, change, fix or try something, in whatever words; never on your own initiative. Which tool fits other requests (and how build loops and jobs go): see ${ASK}. Runs take a few minutes and use the user's Codex quota; the user watches live. ` +
         `The call returns at once and a message brings Codex's summary and the path of its patch. While it works, Codex can ask or tell you things and you reach it with ${TELL}; ${PEEK} asks how it is going without steering it. Review the patch like a colleague's, then apply it, discard it, or send it back with notes with ${APPLY}.`,
       inputSchema: {
         type: 'object',
         properties: {
           request: { type: 'string', description: 'The task, as you would hand it to a senior colleague: the goal, where to start, and what done looks like.' },
+          partner: { type: 'string', enum: ['codex', 'gemini'], description: "Who builds it: codex (OpenAI's Codex) or gemini (Google's Gemini, through the Antigravity app). The user's words decide; otherwise the user's default." },
           title: { type: 'string', description: 'A short name (up to ~60 characters), shown on the card and in the pane.' },
           context: { type: 'string', description: 'Background Codex cannot see: constraints from the user, decisions made, what to avoid.' },
           files: { type: 'array', items: { type: 'string' }, description: 'Files to start from (repo-relative).' },
@@ -13203,7 +13511,7 @@ export const register: Register = (on, options) => {
             type: 'string',
             description: `A Codex conversation (K7Q2) this task follows on from, such as the review whose findings it fixes: Codex starts from that conversation, with what it read and found there. Findings it fixes still need recording with ${TRIAGE}.`,
           },
-          model: { type: 'string', description: "Codex model. Default: the user's pick." },
+          model: { type: 'string', description: MODEL_PARAM },
           effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], description: "Reasoning effort. Default: the user's pick." },
           wait: { type: 'boolean', description: 'Block until Codex finishes (minutes). Default false.' },
           go_ahead: { type: 'boolean', description: 'The user agreed to go ahead after a warning that Codex usage is at 90% or more.' },
@@ -13578,11 +13886,13 @@ export const register: Register = (on, options) => {
       model?: string
       effort?: string
       wait?: boolean
+      partner?: string
     }
     const request = String(a.request ?? '').trim()
     let wait = a.wait === true
     const p = await read($, prefs)
     await ensureCwd($)
+    const asked = wantedPartner(a.partner, a.model, p)
     if (a.reply_to && a.new_job?.trim()) return { deny: 'new_job starts a new conversation: drop reply_to, or drop new_job to carry on this one.' }
     // Claude's own findings for a joint review start nothing new by themselves.
     if (a.reply_to && Array.isArray(a.mine)) {
@@ -13601,13 +13911,26 @@ export const register: Register = (on, options) => {
         return { deny: message(err) }
       }
     }
-    const stop = await guard($, a.go_ahead === true)
+    // A conversation goes on with whoever began it.
+    const replying = a.reply_to ? threadOf(await all($), String(a.reply_to).trim().toUpperCase().replace(/-\d+$/, '')) : []
+    if (replying.length && a.partner && asked !== partnerOf(replying[0])) {
+      return { deny: `${replying[0]?.thread} is ${nameOf(replying[0])}'s conversation; it goes on with ${nameOf(replying[0])}. To ask ${asked === 'both' ? 'both' : PARTNER_NAME[asked as Partner]}, start a new conversation without reply_to.` }
+    }
+    const partners: Partner[] = replying.length ? [partnerOf(replying[0])] : asked === 'both' ? ['codex', 'gemini'] : [asked]
+    const stop = await guard($, a.go_ahead === true, partners)
     if (stop) return { deny: stop }
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
     for (const pic of pictures) {
       if (!(await $.fs.exists(pic))) return { deny: `Picture not found: ${pic}` }
     }
+    if (!replying.length && asked === 'both') {
+      const kind0 = a.kind ?? 'review'
+      if (kind0 === 'joint') return { deny: 'A joint review takes one partner for now: partner "codex" or "gemini". For both of them on it, ask each separately, or hold a council.' }
+      if (a.loop || a.job || a.new_job) return { deny: 'A build loop or a job takes one partner: partner "codex" or "gemini".' }
+      wait = false
+    }
     let started: { consult: Consult; prompt: string }
+    let twin: { consult: Consult; prompt: string } | undefined
     let jobStarted = ''
     try {
       if (a.reply_to) {
@@ -13627,7 +13950,7 @@ export const register: Register = (on, options) => {
           images: pictures,
         })
       } else {
-        if (!request) return { deny: 'Give Codex a request.' }
+        if (!request) return { deny: `Give ${asked === 'gemini' ? 'Gemini' : 'Codex'} a request.` }
         const kind: Kind = a.kind === 'plan' || a.kind === 'question' || a.kind === 'debug' || a.kind === 'joint' || a.kind === 'visual' ? a.kind : 'review'
         const targets = kind === 'visual' ? visualTargets(`${a.url ?? ''} ${a.before_url ?? ''}`) : []
         if (kind === 'visual' && !targets.length && !pictures.length) return { deny: 'Give url (the page to look at) for a visual review, and before_url to compare.' }
@@ -13654,55 +13977,71 @@ export const register: Register = (on, options) => {
         }
         const lens = (a.lens && a.lens in LENSES ? a.lens : kind === 'visual' ? 'ux' : p.lens) as Lens
         if (a.new_job?.trim()) jobStarted = await newJob($, a.new_job)
-        started = await startFirst($, {
-          kind,
-          from: 'claude',
-          toolUseId: e.tool_use_id,
-          title: cut(a.title?.trim() || (kind === 'plan' && plan ? planTitle(plan, request) : request), 70),
-          request,
-          context: a.context?.trim() || undefined,
-          plan,
-          planFile,
-          lens: kind === 'question' || kind === 'debug' ? undefined : lens,
-          scope,
-          files,
-          model: a.model?.trim() || p.model,
-          effort: a.effort?.trim() || p.effort,
-          background: !wait,
-          evidence: a.evidence?.trim() || undefined,
-          images: pictures,
-          targets,
-          loop: kind === 'review' && a.loop === true ? { builder: 'claude' } : undefined,
-          job: jobStarted || a.job?.trim() ? jobFor(await all($), jobStarted || String(a.job)) : undefined,
-        })
+        const job = jobStarted || a.job?.trim() ? jobFor(await all($), jobStarted || String(a.job)) : undefined
+        const start = (partner: Partner) =>
+          startFirst($, {
+            kind,
+            from: 'claude',
+            toolUseId: e.tool_use_id,
+            title: cut(a.title?.trim() || (kind === 'plan' && plan ? planTitle(plan, request) : request), 70),
+            request,
+            context: a.context?.trim() || undefined,
+            plan,
+            planFile,
+            lens: kind === 'question' || kind === 'debug' ? undefined : lens,
+            scope,
+            files,
+            ...modelFor(p, partner, a.model, a.effort),
+            background: !wait,
+            evidence: a.evidence?.trim() || undefined,
+            images: pictures,
+            targets,
+            loop: kind === 'review' && a.loop === true ? { builder: 'claude' } : undefined,
+            job,
+          })
+        started = await start(partners[0] as Partner)
+        // Both: the same request to each, side by side, each knowing the other's conversation.
+        if (partners.length > 1) {
+          twin = await start(partners[1] as Partner)
+          await patch($, started.consult.id, c => ({ ...c, twin: twin?.consult.thread }))
+          await patch($, twin.consult.id, c => ({ ...c, twin: started.consult.thread }))
+        }
       }
     } catch (err) {
       return { deny: err instanceof Error ? err.message : String(err) }
     }
     const { consult, prompt } = started
     const jobNews = jobStarted ? `Started job ${jobStarted} (“${consult.job?.title}”), with this as its first part. ${jobBrief(jobStarted, 'the user')}\n\n` : ''
+    if (twin) {
+      launch($, consult.id, prompt)
+      launch($, twin.consult.id, twin.prompt)
+      const said = (c: Consult) => `${nameOf(c)} (${codexName(c.model)}, ${c.effort}) in ${c.thread}`
+      return {
+        result: `Asked both, side by side: ${said(consult)}, and ${said(twin.consult)}. Each works on its own and the user watches both live. Each answer arrives as a message of its own, usually in a few minutes; when both are in, weigh them together: what both found counts most, and where they differ, check the code. Tell the user both are on it, and carry on with other work if there is any.`,
+      }
+    }
     if (consult.kind === 'joint') {
       launch($, consult.id, prompt)
       return {
-        result: `${jobNews}Joint review ${consult.thread} started: Codex (${consult.model}, ${consult.effort} reasoning) is reviewing on its own, and the user watches live. Now do your own independent review of the same thing; do not wait for Codex. When you are done, send your findings with ${ASK} (reply_to "${consult.thread}", mine: your findings, my_take: the solution you propose). Codex's findings stay sealed until yours are in; then Codex compares notes and you two debate to one solution.`,
+        result: voice(consult, `${jobNews}Joint review ${consult.thread} started: Codex (${consult.model}, ${consult.effort} reasoning) is reviewing on its own, and the user watches live. Now do your own independent review of the same thing; do not wait for Codex. When you are done, send your findings with ${ASK} (reply_to "${consult.thread}", mine: your findings, my_take: the solution you propose). Codex's findings stay sealed until yours are in; then Codex compares notes and you two debate to one solution.`),
       }
     }
     if (!wait) {
       launch($, consult.id, prompt)
       return {
-        result: `${jobNews}Asked Codex (${consult.model}, ${consult.effort} reasoning): conversation ${consult.thread}${consult.round > 1 ? `, round ${consult.round}` : ''}. The user watches it live in the chat. Its answer arrives as a message, usually in a few minutes; meanwhile it may ask or tell you things. Tell the user Codex is on it, and carry on with other work if there is any.`,
+        result: voice(consult, `${jobNews}Asked Codex (${consult.model}, ${consult.effort} reasoning): conversation ${consult.thread}${consult.round > 1 ? `, round ${consult.round}` : ''}. The user watches it live in the chat. Its answer arrives as a message, usually in a few minutes; meanwhile it may ${partnerOf(consult) === 'gemini' ? 'tell you what it is doing' : 'ask or tell you things'}. Tell the user Codex is on it, and carry on with other work if there is any.`),
       }
     }
     // Each step of the run is a $ call, which does not count against this
     // hook's time budget.
-    if (!slotFree()) {
+    if (!slotFree(partnerOf(consult))) {
       await patch($, consult.id, c => ({ ...c, background: true }))
       await persist($)
       launch($, consult.id, prompt)
-      return { result: `${jobNews}Codex is already running ${MAX_RUNS} things in this chat, so ${consult.thread} waits for a free slot (it shows as queued). Its answer comes as a message once it has run; carry on meanwhile.` }
+      return { result: voice(consult, `${jobNews}Codex is already running ${MAX_RUNS} things in this chat, so ${consult.thread} waits for a free slot (it shows as queued). Its answer comes as a message once it has run; carry on meanwhile.`) }
     }
     const done = await runInSlot($, consult.id, prompt, { here: true })
-    return { result: done ? `${jobNews}${resultText(done, await all($))}` : 'Codex did not answer.' }
+    return { result: done ? `${jobNews}${resultText(done, await all($))}` : `${nameOf(consult)} did not answer.` }
   })
 
   on('tool.call', { tool: COUNCIL }, async ($, e) => {
@@ -13736,9 +14075,12 @@ export const register: Register = (on, options) => {
       images?: string[]
       go_ahead?: boolean
       reason?: string
+      partner?: string
     }
     const action = a.action === 'score' || a.action === 'next' || a.action === 'end' ? a.action : 'start'
     const id = String(a.council ?? '').trim().toUpperCase().replace(/-\d+$/, '')
+    const sitting = action === 'start' ? wantedPartner(a.partner, a.model, await read($, prefs)) : partnerOf(threadOf(await all($), id)[0])
+    if (sitting === 'both') return { deny: 'A council sits Claude with one partner for now: partner "codex" or "gemini".' }
     await ensureCwd($)
     if (action !== 'start' && !id) return { deny: `Name the council: council "K7Q2", from the message that started it.` }
     const parked = (Array.isArray(a.parked) ? a.parked : []).map(x => ({ title: String(x?.title ?? '').trim(), detail: String(x?.detail ?? '').trim() || undefined })).filter(x => x.title)
@@ -13774,7 +14116,7 @@ export const register: Register = (on, options) => {
         return { deny: message(err) }
       }
     }
-    const stop = await guard($, a.go_ahead === true)
+    const stop = await guard($, a.go_ahead === true, [sitting])
     if (stop) return { deny: stop }
     // Claude's own screenshots, for the round this call starts.
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
@@ -13836,8 +14178,7 @@ export const register: Register = (on, options) => {
         lens,
         scope,
         files,
-        model: a.model?.trim() || p.model,
-        effort: a.effort?.trim() || p.effort,
+        ...modelFor(p, sitting, a.model, a.effort),
         background: true,
         images: pictures,
         targets,
@@ -13849,26 +14190,35 @@ export const register: Register = (on, options) => {
     const { consult, prompt } = started
     launch($, consult.id, prompt)
     return {
-      result: `Council ${consult.thread} sits: you and Codex (${consult.model}, ${consult.effort} reasoning), up to ${plural(rounds, 'round')}, bar ${target}/10. Codex is scoring round 1 now; its score stays sealed until yours is in, and the user watches the scoreboard. Tell the user in a line, then: ${seatWords(consult.thread, target, consult)}`,
+      result: voice(consult, `Council ${consult.thread} sits: you and Codex (${consult.model}, ${consult.effort} reasoning), up to ${plural(rounds, 'round')}, bar ${target}/10. Codex is scoring round 1 now; its score stays sealed until yours is in, and the user watches the scoreboard. Tell the user in a line, then: ${seatWords(consult.thread, target, consult)}`),
     }
   })
 
   on('tool.call', { tool: TASK }, async ($, e) => {
-    const a = e as unknown as { request?: string; title?: string; context?: string; files?: string[]; images?: string[]; from_review?: string; model?: string; effort?: string; wait?: boolean; go_ahead?: boolean; loop?: boolean; job?: string; new_job?: string }
+    const a = e as unknown as { request?: string; title?: string; context?: string; files?: string[]; images?: string[]; from_review?: string; model?: string; effort?: string; wait?: boolean; go_ahead?: boolean; loop?: boolean; job?: string; new_job?: string; partner?: string }
     const request = String(a.request ?? '').trim()
-    if (!request) return { deny: 'Give Codex a task.' }
-    // Following on from a conversation: Codex starts from its thread (its latest).
+    const p = await read($, prefs)
+    const asked = wantedPartner(a.partner, a.model, p)
+    if (asked === 'both') return { deny: 'A task takes one builder for now: partner "codex" or "gemini".' }
+    if (!request) return { deny: `Give ${PARTNER_NAME[asked]} a task.` }
+    // Following on from a conversation: Codex starts from its thread (its latest). Gemini, which Antigravity
+    // cannot copy mid-conversation, starts fresh with the review's findings in its context instead.
     let forkFrom: string | undefined
+    let followsOn = ''
     if (a.from_review?.trim()) {
       const from = String(a.from_review).trim().toUpperCase().replace(/-\d+$/, '')
       const rounds = threadOf(await all($), from)
-      if (!rounds.length) return { deny: `No Codex conversation ${from}.` }
-      forkFrom = latestThread(rounds)
-      if (!forkFrom) return { deny: `${from} has no Codex thread to start from: drop from_review, and put what the task needs in request and context.` }
+      if (!rounds.length) return { deny: `No conversation ${from}.` }
+      if (asked === 'codex' && partnerOf(rounds[0]) === 'codex') {
+        forkFrom = latestThread(rounds)
+        if (!forkFrom) return { deny: `${from} has no Codex thread to start from: drop from_review, and put what the task needs in request and context.` }
+      } else {
+        const found = threadFindings(await all($), from).filter(f => f.state === 'open')
+        followsOn = `This task follows on from ${nameOf(rounds[0])}'s conversation ${from} (“${rounds[0]?.title}”).${found.length ? ` Its open findings:\n${findingLines(found)}` : ''}`
+      }
     }
-    const p = await read($, prefs)
     await ensureCwd($)
-    const stop = await guard($, a.go_ahead === true)
+    const stop = await guard($, a.go_ahead === true, [asked])
     if (stop) return { deny: stop }
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
     for (const pic of pictures) {
@@ -13882,10 +14232,9 @@ export const register: Register = (on, options) => {
       toolUseId: e.tool_use_id,
       title: cut(a.title?.trim() || request, 70),
       request,
-      context: a.context?.trim() || undefined,
+      context: [a.context?.trim(), followsOn].filter(Boolean).join('\n\n') || undefined,
       files: (Array.isArray(a.files) ? a.files : []).map(String),
-      model: a.model?.trim() || p.model,
-      effort: a.effort?.trim() || p.effort,
+      ...modelFor(p, asked, a.model, a.effort),
       background: !wait,
       images: pictures,
       loop: a.loop === true ? { builder: 'codex' } : undefined,
@@ -13896,17 +14245,17 @@ export const register: Register = (on, options) => {
     if (!wait) {
       launch($, consult.id, prompt)
       return {
-        result: `${jobNews}Handed Codex task ${consult.thread} (${consult.model}, ${consult.effort} reasoning). It works in its own worktree; the user watches live. A message brings its summary and patch, usually in a few minutes; meanwhile it may ask or tell you things. Tell the user Codex is on it, and carry on meanwhile.`,
+        result: voice(consult, `${jobNews}Handed Codex task ${consult.thread} (${consult.model}, ${consult.effort} reasoning). It works in its own worktree; the user watches live. A message brings its summary and patch, usually in a few minutes; meanwhile it may ask or tell you things. Tell the user Codex is on it, and carry on meanwhile.`),
       }
     }
-    if (!slotFree()) {
+    if (!slotFree(partnerOf(consult))) {
       await patch($, consult.id, c => ({ ...c, background: true }))
       await persist($)
       launch($, consult.id, prompt)
-      return { result: `${jobNews}Codex is already running ${MAX_RUNS} things in this chat, so task ${consult.thread} waits for a free slot (it shows as queued). A message brings its summary and patch once it has run; carry on meanwhile.` }
+      return { result: voice(consult, `${jobNews}Codex is already running ${MAX_RUNS} things in this chat, so task ${consult.thread} waits for a free slot (it shows as queued). A message brings its summary and patch once it has run; carry on meanwhile.`) }
     }
     const done = await runInSlot($, consult.id, prompt, { here: true })
-    return { result: done ? `${jobNews}${resultText(done, await all($))}` : 'Codex did not finish.' }
+    return { result: done ? `${jobNews}${resultText(done, await all($))}` : `${nameOf(consult)} did not finish.` }
   })
 
   on('tool.call', { tool: APPLY }, async ($, e) => {

@@ -36,6 +36,15 @@ const STOP = 'mcp__claudex__stop'
 const TELL = 'mcp__claudex__tell'
 const PEEK = 'mcp__claudex__peek'
 const COUNCIL = 'mcp__claudex__council'
+/** Gemini's review: one finding of its own. */
+const GEMINI_REVIEW = {
+  verdict: 'changes_needed',
+  summary: 'The cache is keyed well; the session end leaks a listener.',
+  answer: '',
+  findings: [{ severity: 'medium', title: 'Listener never removed', file: 'src/cache.ts', line: 41, detail: 'Each session adds one.', suggestion: 'Remove it on end.' }],
+  responses: [],
+}
+
 const TASK_DONE = {
   summary: 'Added a reduced-motion path to the pinned scenes.',
   changes: [{ file: 'src/a.ts', what: 'Skips the animation when reduced motion is on.' }],
@@ -110,6 +119,10 @@ function world(
     councilScores?: number[]
     /** Mid-run, Codex answers a side question from its inbox (or, "fail", cannot). */
     aside?: true | 'fail'
+    /** Antigravity, for Gemini: running (the default), closed, or not installed. */
+    antigravity?: 'running' | 'closed' | 'missing'
+    /** Gemini's runs wait for the gemini gate. */
+    holdGemini?: boolean
   } = {},
 ) {
   const clock = mock.clock(on, { now: 1_760_000_000_000 })
@@ -154,6 +167,7 @@ function world(
   let moved = false
   let resumeFailed = false
   let councilRound = 0
+  let geminiRuns = 0
   goneCodex.clear()
   if (opts.stale) goneCodex.add('C:\\old\\codex.exe')
   on('process.run', (_: unknown, e: { argv: readonly string[] }) => {
@@ -173,6 +187,25 @@ function world(
       if (script === 'codex-probe.mjs') {
         if (String(args[1] ?? '').includes('\\old\\')) return ok('{"ok":false,"stage":"start","error":"spawn C:\\\\old\\\\codex.exe ENOENT"}')
         return ok(JSON.stringify({ ok: true, version: '0.163.0-alpha.10.2', signedIn: true, account: { type: 'chatgpt', plan: 'pro' }, models: opts.models ?? [] }))
+      }
+      // Antigravity, for Gemini: its state, models and quota.
+      if (script === 'antigravity-probe.mjs') {
+        if (opts.antigravity === 'closed' || opts.antigravity === 'missing') return ok(JSON.stringify({ ok: true, running: false, installed: opts.antigravity !== 'missing' }))
+        return ok(
+          JSON.stringify({
+            ok: true,
+            running: true,
+            installed: true,
+            version: '2.32.1',
+            signedIn: true,
+            plan: 'Pro',
+            models: [
+              { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', isDefault: true },
+              { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+            ],
+            usage: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', label: 'Five Hour Limit Remaining', left: 0.8, resetsAt: 1791596681 }, { id: 'gemini-weekly', window: 'weekly', label: 'Weekly', left: 0.96, resetsAt: 1791596681 }] }] },
+          }),
+        )
       }
       if (script === 'codex-usage.mjs') return ok(`{"at":"2026-10-03T14:58:43Z","plan":"pro","primary":{"used_percent":${opts.usage ?? 3},"window_minutes":10080,"resets_at":1791596681},"credits":{"balance":"62500"}}`)
       if (script === 'task.mjs') return ok(JSON.stringify({ ok: true, worktree: 'C:\\wt\\T1', base: 'abc123', patch: 'C:\\wt\\T1.patch', ...(opts.linkedDeps ? { linked: ['node_modules'], checks: ['npm test'] } : {}) }))
@@ -225,12 +258,34 @@ function world(
   gate('inbox-stop')
   gate('inbox-permit')
   gate('inbox-aside')
+  gate('gemini')
+  if (!opts.holdGemini) gates.gemini?.open()
   on('process.spawn', async function* (_: unknown, e: { argv: readonly string[]; input?: string }) {
     spawns.push(e.argv)
     inputs.push(String(e.input ?? ''))
     // The old Codex app's folder is gone after its update.
     if (e.argv.some(a => String(a).includes('\\old\\'))) throw new Error('The system cannot find the path specified.')
     const argv = e.argv.join(' ')
+    // Gemini through the Antigravity bridge: it reads a file, then answers in the round's schema.
+    if (argv.includes('antigravity.mjs')) {
+      geminiRuns++
+      yield line({ type: 'bridge.started', pid: 5151, codex_pid: null })
+      yield line({ type: 'partner.version', partner: 'gemini', version: '2.32.1' })
+      yield line({ type: 'thread.settings', model: 'Gemini 4 Hydrogen (High)', instructions: [] })
+      yield line({ type: 'thread.started', thread_id: argv.includes(' -Thread ') ? 'cascade-1' : `cascade-${geminiRuns}` })
+      yield line({ type: 'turn.started' })
+      yield line({ type: 'item.started', item: { id: 's2', type: 'step', verb: 'Read', text: 'src/cache.ts', file: 'C:\\repo\\src\\cache.ts' } })
+      yield line({ type: 'item.completed', item: { id: 's2', type: 'step', verb: 'Read', text: 'src/cache.ts', file: 'C:\\repo\\src\\cache.ts' } })
+      await gates.gemini?.wait
+      const text = argv.includes('council.schema.json')
+        ? JSON.stringify({ score: 8.5, summary: 'Solid; one gap left.', gap: 'Cover the reset.', findings: [], parked: [], responses: [] })
+        : argv.includes('task.schema.json')
+          ? JSON.stringify(TASK_DONE)
+          : JSON.stringify(GEMINI_REVIEW)
+      yield line({ type: 'item.completed', item: { id: 'answer', type: 'agent_message', text, phase: 'final_answer' } })
+      yield line({ type: 'turn.completed', usage: { input_tokens: 30000, cached_input_tokens: 14000, output_tokens: 400, reasoning_output_tokens: 0 } })
+      return { value: { code: 0, signal: null } }
+    }
     // A council round: Codex scores the work. Its first round waits for the review gate, so a test can hold it.
     if (argv.includes('council.schema.json')) {
       const n = councilRound++
@@ -2229,7 +2284,7 @@ test("a task that follows on from a review starts from the review's own Codex th
   expect(spawned[spawned.indexOf('-Fork') + 1]).toBe('thread-review')
   expect(spawned).not.toContain('-Thread')
   const missing = await $.tool.call({ tool: TASK, tool_use_id: 'tu-none', request: 'Fix it.', from_review: 'ZZZZ' } as never)
-  expect(String((missing as { deny?: unknown }).deny)).toContain('No Codex conversation ZZZZ')
+  expect(String((missing as { deny?: unknown }).deny)).toContain('No conversation ZZZZ')
 })
 
 test('a finished task can be tried another way: a new task that starts from the first attempt, which stays as it is', { timeoutMs: 30_000 }, async ($, on) => {
@@ -2671,4 +2726,102 @@ test('a side answer given in the round JSON reads as words', () => {
   )
   expect(asideAnswer('{"answer":"Halfway.","summary":"x"}')).toBe('Halfway.')
   expect(asideAnswer('{not json')).toBe('{not json')
+})
+
+test('Gemini reviews through Antigravity: its own bridge, model and name, read steps, and the result in its name', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-gem', request: 'Review the cache change.', title: 'Cache change', partner: 'gemini' } as never))
+  expect(asked).toContain('Asked Gemini (gemini-4-hydrogen, high reasoning)')
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Gemini (gemini-4-hydrogen, high reasoning) answered')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const spawn = w.spawns.find(a => a.join(' ').includes('antigravity.mjs')) as readonly string[]
+  expect(spawn.join(' ')).toContain('-Model gemini-4-hydrogen -Effort high -Sandbox read-only')
+  expect(spawn.join(' ')).toContain('reply.schema.json')
+  expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs'))).toBe(false)
+  // Gemini is told who it is, and Claude hears back in Gemini's name, its finding as Gemini wrote it.
+  expect(String(w.inputs.at(-1))).toContain('You are Gemini, giving an independent second opinion to Claude')
+  const told = w.told.find(t => t.includes('answered conversation')) as string
+  expect(told).toContain('Gemini (gemini-4-hydrogen, high reasoning) answered conversation')
+  expect(told).toContain('Listener never removed')
+  expect(told).not.toContain('Codex (')
+  // The card names Gemini, and shows the file it read.
+  const card_ = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...card('tu-gem', ASK) })
+  expect(await card_.find({ type: 'Text', text: /^Gemini$/ })).toBeDefined()
+  await card_.unmount()
+})
+
+test('both partners side by side: one conversation each, each told of the other, both answers in their own names', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  w.gates.review?.open()
+  const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-both', request: 'Review the cache change.', title: 'Cache change', partner: 'both', wait: true } as never))
+  expect(asked).toContain('Asked both, side by side: Codex (GPT-6.1-Sol, high)')
+  expect(asked).toContain('and Gemini (Gemini 4 Hydrogen, high)')
+  for (let i = 0; i < 8 && w.told.filter(t => t.includes('answered conversation')).length < 2; i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs'))).toBe(true)
+  expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs'))).toBe(true)
+  const answers = w.told.filter(t => t.includes('answered conversation'))
+  expect(answers.some(t => t.includes('Codex (gpt-6.1-sol'))).toBe(true)
+  expect(answers.some(t => t.includes('Gemini (gemini-4-hydrogen'))).toBe(true)
+  // A joint review takes one partner.
+  expect(said(await $.tool.call({ tool: ASK, request: 'Look at it together.', kind: 'joint', partner: 'both' } as never))).toContain('A joint review takes one partner')
+})
+
+test('Gemini needs Antigravity open: a closed app is said plainly, and nothing starts', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'closed' })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const refused = said(await $.tool.call({ tool: ASK, request: 'Review it.', partner: 'gemini' } as never))
+  expect(refused).toContain('Antigravity is not running')
+  expect(refused).toContain('Open the Antigravity app')
+  expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs'))).toBe(false)
+})
+
+test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conversation, and the person can make Gemini the default', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const first = said(await $.tool.call({ tool: ASK, request: 'What does the cache key include?', kind: 'question', model: 'gemini-4-argon', effort: 'medium' } as never))
+  expect(first).toContain('Asked Gemini (gemini-4-argon, medium reasoning)')
+  const id = first.match(/conversation (\w{4})/)?.[1] as string
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('answered conversation')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  // The conversation goes on with Gemini, in Antigravity's own conversation.
+  await $.tool.call({ tool: ASK, request: 'And the session id?', reply_to: id } as never)
+  await w.clock.settle()
+  expect(w.spawns.filter(a => a.join(' ').includes('antigravity.mjs')).at(-1)?.join(' ')).toContain('-Thread cascade-1')
+  expect(said(await $.tool.call({ tool: ASK, request: 'Codex, your view?', reply_to: id, partner: 'codex' } as never))).toContain("is Gemini's conversation")
+
+  // The pane: Gemini's line, its pickers, and the default partner.
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...PANE })
+  await pane.press({ key: 'board-more' })
+  const gemLine = await pane.find({ type: 'Text', text: /Pro plan · used: 5-hour 20%/ })
+  expect(gemLine).toBeDefined()
+  await pane.select({ key: 'pref-partner', value: 'gemini' })
+  await pane.unmount()
+  const next = said(await $.tool.call({ tool: ASK, request: 'Review it.' } as never))
+  expect(next).toContain('Asked Gemini (gemini-4-hydrogen, high reasoning)')
+})
+
+test('a council sits Claude with Gemini: its rounds run through Antigravity and the reveal names Gemini', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'gemini' } as never))
+  expect(started).toContain('you and Gemini (gemini-4-hydrogen, high reasoning)')
+  const id = started.match(/Council (\w{4}) sits/)?.[1] as string
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Gemini has scored')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  expect(w.spawns.find(a => a.join(' ').includes('antigravity.mjs'))?.join(' ')).toContain('council.schema.json')
+  const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: id, score: 8.8, summary: 'Close.' } as never))
+  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toContain("Gemini's findings:")
+  expect(said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Again.', partner: 'both' } as never))).toContain('one partner for now')
 })

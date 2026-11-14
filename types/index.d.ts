@@ -7,6 +7,9 @@ export type CodexStatus = 'queued' | 'sending' | 'thinking' | 'reading' | 'done'
 
 export type CodexVerdict = 'approve' | 'approve_with_nits' | 'changes_needed' | 'rethink' | 'answer'
 
+/** Who does a round's work: OpenAI's Codex, or Google's Gemini through the Antigravity app. */
+export type CodexPartner = 'codex' | 'gemini'
+
 export type CodexVerb = 'Read' | 'Search' | 'Git' | 'List' | 'Run' | 'Edit' | 'Note' | 'Think' | 'Plan'
 
 export type CodexLens = 'general' | 'correctness' | 'security' | 'performance' | 'tests' | 'simplicity' | 'ux'
@@ -252,8 +255,13 @@ export type CodexConsult = {
   lens?: CodexLens
   scope?: string
   diffstat?: string
+  /** Who does this round: Codex when it is not said (every round before Gemini joined). */
+  partner?: CodexPartner
+  /** Asked of both partners side by side: the other partner's conversation on the same request. */
+  twin?: string
   model: string
   effort: string
+  /** The partner's own conversation id (Codex's thread, or Antigravity's conversation for Gemini). */
   codexThread?: string
   status: CodexStatus
   background: boolean
@@ -492,6 +500,11 @@ export type CodexPrefs = {
   tier?: string
   /** How much the scenes move: full, calm (a burst on each change, the default) or still. */
   motion?: 'full' | 'calm' | 'still'
+  /** Who new work goes to when nobody says: Codex (the default), Gemini, or both side by side where that works. */
+  partner?: CodexPartner | 'both'
+  /** Gemini's model and effort, as Antigravity offers them (gemini-4-hydrogen, high). */
+  geminiModel?: string
+  geminiEffort?: string
 }
 
 /** What Codex says about itself: its version, the account signed in, and the models it offers. */
@@ -503,6 +516,23 @@ export type CodexInfo = {
   at: number
 }
 
+
+/**
+ * What the Antigravity app says, for Gemini: whether it runs and is signed in, its version and plan,
+ * the Gemini models it offers, and how much of the plan's quota is left (each bucket's share left,
+ * 0 to 1, and when it resets, in unix seconds).
+ */
+export type GeminiInfo = {
+  running: boolean
+  installed?: boolean
+  signedIn?: boolean
+  version?: string
+  plan?: string | null
+  models: { id: string; name: string; efforts: string[]; defaultEffort?: string; isDefault?: boolean; images?: boolean }[]
+  usage?: { groups: { name: string; buckets: { id: string; window: string; label: string; left: number | null; resetsAt: number | null }[] }[] }
+  error?: string
+  at: number
+}
 
 /** A chat (Claude Code session) using the mod, as the others see it. */
 export type CodexChat = {
@@ -545,6 +575,8 @@ declare module 'claude-code' {
       minute: number
       /** Codex's version, account and models, as its app server reported them. */
       info: CodexInfo | null
+      /** Antigravity's state for Gemini: running, signed in, its models and quota. */
+      gemini: GeminiInfo | null
     }
   }
 }
