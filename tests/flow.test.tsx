@@ -119,8 +119,8 @@ function world(
     councilScores?: number[]
     /** Mid-run, Codex answers a side question from its inbox (or, "fail", cannot). */
     aside?: true | 'fail'
-    /** Antigravity, for Gemini: running (the default), closed, or not installed. */
-    antigravity?: 'running' | 'closed' | 'missing'
+    /** Antigravity, for Gemini: its agent starts (the default), will not start, holds no account, or is not installed. */
+    antigravity?: 'running' | 'closed' | 'signedOut' | 'missing'
     /** Gemini's runs wait for the gemini gate. */
     holdGemini?: boolean
   } = {},
@@ -190,11 +190,14 @@ function world(
       }
       // Antigravity, for Gemini: its state, models and quota.
       if (script === 'antigravity-probe.mjs') {
-        if (opts.antigravity === 'closed' || opts.antigravity === 'missing') return ok(JSON.stringify({ ok: true, running: false, installed: opts.antigravity !== 'missing' }))
+        if (opts.antigravity === 'closed' || opts.antigravity === 'missing' || opts.antigravity === 'signedOut') {
+          return ok(JSON.stringify({ ok: true, running: false, installed: opts.antigravity !== 'missing', signIn: opts.antigravity === 'signedOut' }))
+        }
         return ok(
           JSON.stringify({
             ok: true,
             running: true,
+            own: true,
             installed: true,
             version: '2.32.1',
             signedIn: true,
@@ -2775,13 +2778,19 @@ test('both partners side by side: one conversation each, each told of the other,
   expect(said(await $.tool.call({ tool: ASK, request: 'Loop it.', partner: 'both', loop: true } as never))).toContain('A build loop or a job takes one partner')
 })
 
-test('Gemini needs Antigravity open: a closed app is said plainly, and nothing starts', { timeoutMs: 30_000 }, async ($, on) => {
-  const w = world(on, { antigravity: 'closed' })
+test('Gemini needs Antigravity installed and signed in once, not open: each missing piece is said plainly, and nothing starts', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'signedOut' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const refused = said(await $.tool.call({ tool: ASK, request: 'Review it.', partner: 'gemini' } as never))
-  expect(refused).toContain('Antigravity is not running')
-  expect(refused).toContain('Open the Antigravity app')
+  expect(refused).toContain('Antigravity is signed out')
+  expect(refused).toContain('after that Gemini runs without it')
   expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs'))).toBe(false)
+})
+
+test('without Antigravity installed, Gemini says so', { timeoutMs: 30_000 }, async ($, on) => {
+  world(on, { antigravity: 'missing' })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  expect(said(await $.tool.call({ tool: ASK, request: 'Review it.', partner: 'gemini' } as never))).toContain('which is not installed here')
 })
 
 test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conversation, and the person can make Gemini the default', { timeoutMs: 30_000 }, async ($, on) => {
@@ -2803,7 +2812,7 @@ test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conver
   // The pane: Gemini's line, its pickers, and the default partner.
   const pane = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...PANE })
   await pane.press({ key: 'board-more' })
-  const gemLine = await pane.find({ type: 'Text', text: /Pro plan · used: 5-hour 20%/ })
+  const gemLine = await pane.find({ type: 'Text', text: /Pro plan · used: 5-hour 20%.*no window needed/ })
   expect(gemLine).toBeDefined()
   await pane.select({ key: 'pref-partner', value: 'gemini' })
   await pane.unmount()

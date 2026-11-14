@@ -1,10 +1,10 @@
-// Asks the running Antigravity app's agent whether it is signed in, which
-// Gemini models it offers and how much of the plan's quota is left. No model
-// runs. Prints one JSON line:
+// Asks Antigravity's agent (Claudex's own, started headless for the question,
+// else a running app's) whether it is signed in, which Gemini models it offers
+// and how much of the plan's quota is left. No model runs. Prints one JSON line:
 //
-//   { ok: true, running: true, version, signedIn, plan, models: [...], usage: { groups: [...] } }
-//   { ok: true, running: false }                     Antigravity is not running (or not installed)
-//   { ok: false, stage, error }                      it is running but would not answer
+//   { ok: true, running: true, own, version, signedIn, plan, models: [...], usage: { groups: [...] } }
+//   { ok: true, running: false, installed, signIn }  no agent: not installed, or signed out (signIn)
+//   { ok: false, stage, error }                      an agent answered, but not to this
 //
 //   node antigravity-probe.mjs
 import { existsSync } from 'node:fs'
@@ -42,18 +42,24 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 async function main() {
   // The discovery file and the helpers that read models live with the bridge.
   process.env.CLAUDEX_IMPORT = '1'
-  const { hubOf, modelsOf } = await import('./antigravity.mjs')
-  const hub = hubOf()
-  if (!hub) return print({ ok: true, running: false, installed: installed() })
+  const { agentFor, modelsOf } = await import('./antigravity.mjs')
+  const found = await agentFor()
+  const hub = found.hub
+  if (!hub) return print({ ok: true, running: false, installed: found.why !== 'missing' && installed(), signIn: found.why === 'signIn' })
+  const done = code => {
+    hub.stop?.()
+    setTimeout(() => process.exit(code), 200)
+  }
   let auth
   try {
     auth = await call(hub, 'GetAuthStatus')
   } catch (err) {
     const refused = err?.cause?.code === 'ECONNREFUSED'
-    return print(refused ? { ok: true, running: false, installed: installed() } : { ok: false, stage: 'auth', error: String(err?.message ?? err) })
+    print(refused ? { ok: true, running: false, installed: installed() } : { ok: false, stage: 'auth', error: String(err?.message ?? err) })
+    return done(0)
   }
   const signedIn = auth?.authResult?.hasValidAuth === true
-  const out = { ok: true, running: true, installed: true, version: String(hub.lsVersion ?? ''), signedIn }
+  const out = { ok: true, running: true, own: Boolean(hub.own), installed: true, version: String(hub.lsVersion ?? ''), signedIn }
   try {
     const status = await call(hub, 'GetUserStatus')
     out.plan = status?.userStatus?.planStatus?.planInfo?.planName ?? null
@@ -96,6 +102,7 @@ async function main() {
     }
   } catch {}
   print(out)
+  done(0)
 }
 
 main().catch(err => print({ ok: false, stage: 'start', error: String(err?.message ?? err) }))

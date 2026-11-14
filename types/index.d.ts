@@ -523,8 +523,12 @@ export type CodexInfo = {
  * 0 to 1, and when it resets, in unix seconds).
  */
 export type GeminiInfo = {
+  /** An agent answered: Claudex's own (started headless, `own`) or a running app's. */
   running: boolean
+  own?: boolean
   installed?: boolean
+  /** Antigravity holds no signed-in account: it needs signing in once. */
+  signIn?: boolean
   signedIn?: boolean
   version?: string
   plan?: string | null

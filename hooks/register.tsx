@@ -425,8 +425,9 @@ export async function preflight($: Engine) {
   return codex
 }
 
-const GEMINI_CLOSED = 'Antigravity is not running, and Gemini runs through it. Open the Antigravity app (signed in with your Google account), then try again.'
-const GEMINI_MISSING = 'Gemini runs through the Antigravity app, which is not installed here. Install Antigravity and sign in with your Google account.'
+const GEMINI_CLOSED = "Antigravity's agent would not start, and the Antigravity app is not running. Open Antigravity once, then try again."
+const GEMINI_MISSING = 'Gemini runs through the Antigravity app, which is not installed here. Install Antigravity and sign in with your Google account once.'
+const GEMINI_SIGN_IN = 'Antigravity is signed out. Open the Antigravity app once and sign in with your Google account; after that Gemini runs without it.'
 
 /** What antigravity-probe.mjs says about Gemini, kept for the pane; asked again after a minute, or when forced. */
 export async function probeGemini($: Engine, force = false): Promise<GeminiInfo> {
@@ -440,7 +441,9 @@ export async function probeGemini($: Engine, force = false): Promise<GeminiInfo>
         ? { running: true, models: now?.models ?? [], usage: now?.usage, error: String(out.error ?? 'no answer'), at: Date.now() }
         : {
             running: Boolean(out.running),
+            own: out.own === true,
             installed: out.installed !== false,
+            signIn: out.signIn === true,
             signedIn: out.signedIn === true,
             version: out.version ? String(out.version) : undefined,
             plan: out.plan ?? null,
@@ -459,8 +462,8 @@ export async function probeGemini($: Engine, force = false): Promise<GeminiInfo>
 export async function preflightGemini($: Engine) {
   const g = await probeGemini($)
   if (g.running && g.error) throw new Error(`Antigravity could not be reached: ${g.error}`)
-  if (!g.running) throw new Error(g.installed === false ? GEMINI_MISSING : GEMINI_CLOSED)
-  if (!g.signedIn) throw new Error('Antigravity is signed out. Open it, sign in with your Google account, then try again.')
+  if (!g.running) throw new Error(g.installed === false ? GEMINI_MISSING : g.signIn ? GEMINI_SIGN_IN : GEMINI_CLOSED)
+  if (!g.signedIn) throw new Error(GEMINI_SIGN_IN)
   return g
 }
 
@@ -953,6 +956,8 @@ export function explainFailure(o: Pick<CodexOutcome, 'kind' | 'status'>, raw: st
   if (x.partner === 'gemini') {
     const said = raw.trim() ? ` (Antigravity: ${cut(raw, 220)})` : ''
     if (o.kind === 'antigravityNotRunning') return GEMINI_CLOSED
+    if (o.kind === 'antigravitySignedOut') return GEMINI_SIGN_IN
+    if (o.kind === 'antigravityMissing') return GEMINI_MISSING
     if (o.kind === 'modelNotFound') return `Antigravity does not offer ${model} on your plan. Pick another Gemini model in the Claudex pane (Usage & settings), then run it again.${said}`
     if (/quota|rate limit|exhausted|capacity/i.test(raw)) return `Your Gemini quota in Antigravity is used up for now, or Gemini is busy. Its Usage & settings row says when it resets; or run this with Codex instead.${said}`
     return raw
@@ -10537,8 +10542,8 @@ const DOZE_MS = 3 * 60 * 60_000
 function GeminiFacts(el: Elements, gem: GeminiInfo | null) {
   const { Text } = el
   if (!gem) return <Text dimColor>not checked yet</Text>
-  if (!gem.running) return <Text color={WARN}>{gem.installed === false ? 'needs the Antigravity app' : 'open Antigravity to use it'}</Text>
-  if (!gem.signedIn) return <Text color={WARN}>sign in to Antigravity</Text>
+  if (!gem.running) return <Text color={WARN}>{gem.installed === false ? 'needs the Antigravity app installed' : gem.signIn ? 'sign in to Antigravity once' : 'Antigravity would not start'}</Text>
+  if (!gem.signedIn) return <Text color={WARN}>sign in to Antigravity once</Text>
   const now = Date.now() / 1000
   const buckets = (gem.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets)
   const used = buckets
@@ -10551,7 +10556,7 @@ function GeminiFacts(el: Elements, gem: GeminiInfo | null) {
   const top = Math.max(0, ...used.map(x => x.pct))
   return (
     <Text color={top >= 90 ? BAD : top >= 75 ? WARN : undefined}>
-      {[gem.plan ? `${gem.plan} plan` : '', used.length ? `used: ${used.map(x => x.words).join(' · ')}` : '', gem.version ? `Antigravity ${gem.version}` : ''].filter(Boolean).join(' · ')}
+      {[gem.plan ? `${gem.plan} plan` : '', used.length ? `used: ${used.map(x => x.words).join(' · ')}` : '', gem.version ? `Antigravity ${gem.version}${gem.own ? ', no window needed' : ''}` : ''].filter(Boolean).join(' · ')}
     </Text>
   )
 }
@@ -13272,7 +13277,7 @@ export const say =
 
 /** What the tools that start work say about the two partners. */
 const PARTNERS_WORDS =
-  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app, which must be open). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
+  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app: installed and signed in once, no window needed). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
 const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for build loops or jobs). Default: the user's default partner."
 const MODEL_PARAM =
   "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."

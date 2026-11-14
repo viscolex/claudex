@@ -1,11 +1,16 @@
-// Runs one turn of Google's Gemini through the Antigravity app's own agent, the
-// one its window drives, and prints what happens as the same JSON lines
-// appserver.mjs prints for Codex (thread.started, turn.started, item.started /
-// item.completed, turn.completed, turn.failed, steer.*, aside.*, ...), so the
-// mod treats a Gemini round as it treats a Codex one. Antigravity must be
-// running and signed in: its agent listens on the port its discovery file
-// names (~/.gemini/antigravity/daemon/hub_<port>.json), with a token from the
-// same file.
+// Runs one turn of Google's Gemini through Antigravity's own agent (the
+// language server its window drives), and prints what happens as the same JSON
+// lines appserver.mjs prints for Codex (thread.started, turn.started,
+// item.started / item.completed, turn.completed, turn.failed, steer.*,
+// aside.*, ...), so the mod treats a Gemini round as it treats a Codex one.
+//
+// No window is needed: the run starts an agent of its own from the installed
+// app, headless, in Claudex's own data folder (~/.claude/claudex/gemini, so
+// its conversations stay out of the app's history), signed in with the account
+// the Antigravity app keeps in the system's credential store; it ends with the
+// run. Only when that agent cannot start does the run use the agent of a
+// running Antigravity app (found by its discovery file,
+// ~/.gemini/antigravity/daemon/hub_<port>.json).
 //
 // What it prints beyond appserver.mjs's events:
 //   partner.version           Antigravity's agent version
@@ -28,9 +33,11 @@
 // name Antigravity shows, in lower case with dashes) and -Effort the variant (low, medium, high, xhigh);
 // the nearest variant Antigravity offers is used. The prompt comes on stdin, as { prompt, instructions?,
 // context? } with -Envelope.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, relative } from 'node:path'
-import { flags, home } from './lib.mjs'
+import { flags, home, mac, windows } from './lib.mjs'
 
 const opts = flags()
 const inbox = opts.inbox
@@ -70,6 +77,122 @@ export function hubOf() {
 }
 
 const SERVICE = 'exa.language_server_pb.LanguageServerService'
+
+/** Where Claudex's own agent keeps its data: its conversations, apart from the app's. */
+export const OWN_DIR = join(home, '.claude', 'claudex', 'gemini')
+
+/** Antigravity's agent as the app installs it, or nothing when the app is not installed. */
+export function agentBinary() {
+  const roots = windows
+    ? [join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'resources', 'bin')]
+    : mac
+      ? ['/Applications/Antigravity.app/Contents/Resources/bin', join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin'), '/Applications/Antigravity.app/Contents/Resources/app/bin']
+      : []
+  for (const dir of roots) {
+    try {
+      const name = readdirSync(dir).find(n => /^language_server/.test(n) && !/\.(map|txt|json)$/.test(n))
+      if (name) return join(dir, name)
+    } catch {}
+  }
+  return undefined
+}
+
+/** The agent version to give: the running app's when it says, else the last one seen, else this release's. */
+function agentVersion() {
+  const app = hubOf()
+  const seen = join(OWN_DIR, 'version.txt')
+  if (app?.lsVersion) {
+    try {
+      mkdirSync(OWN_DIR, { recursive: true })
+      writeFileSync(seen, String(app.lsVersion))
+    } catch {}
+    return String(app.lsVersion)
+  }
+  try {
+    return readFileSync(seen, 'utf8').trim() || '2.32.1'
+  } catch {
+    return '2.32.1'
+  }
+}
+
+/**
+ * Claudex's own agent, started headless for this run: its address and token, and the process (it ends when
+ * its input closes, so with the run). `{ signIn: true }` when the account Antigravity keeps is not there
+ * (never signed in, or signed out); nothing when the app is not installed or the agent would not start.
+ */
+export async function startOwnAgent(ms = 20_000) {
+  const bin = agentBinary()
+  if (!bin) return undefined
+  try {
+    mkdirSync(OWN_DIR, { recursive: true })
+  } catch {}
+  const csrfToken = randomUUID()
+  const version = agentVersion()
+  let child
+  try {
+    child = spawn(
+      bin,
+      [
+        '--standalone',
+        '--override_ide_name', 'antigravity',
+        '--subclient_type', 'hub',
+        '--override_ide_version', version,
+        '--override_user_agent_name', 'antigravity',
+        '--https_server_port', '0',
+        '--csrf_token', csrfToken,
+        '--app_data_dir', 'antigravity',
+        '--gemini_dir', OWN_DIR,
+        '--api_server_url', 'https://generativelanguage.googleapis.com',
+        '--cloud_code_endpoint', 'https://daily-cloudcode-pa.googleapis.com',
+        '--exit_on_stdin_close',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    )
+  } catch {
+    return undefined
+  }
+  let log = ''
+  const read = d => {
+    log = (log + d).slice(-20_000)
+  }
+  child.stdout.on('data', read)
+  child.stderr.on('data', read)
+  child.on('error', () => undefined)
+  const stop = () => {
+    try {
+      child.stdin.end()
+    } catch {}
+    setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+    }, 1500).unref?.()
+  }
+  const until = Date.now() + ms
+  while (Date.now() < until && child.exitCode === null) {
+    if (/Please visit the following URL/.test(log)) {
+      stop()
+      return { signIn: true }
+    }
+    const port = /random port at (\d+) for HTTP(?!S)/.exec(log)?.[1]
+    if (port) return { httpPort: Number(port), csrfToken, lsVersion: version, own: true, stop }
+    await new Promise(done => setTimeout(done, 100))
+  }
+  stop()
+  return undefined
+}
+
+/**
+ * The agent a run speaks to: Claudex's own when it starts, else a running app's. `why` says what is missing
+ * when there is none: "missing" (Antigravity not installed), "signIn" (signed out), or "closed".
+ */
+export async function agentFor() {
+  const own = await startOwnAgent()
+  if (own && !own.signIn) return { hub: own }
+  const app = hubOf()
+  if (app) return { hub: app }
+  return { why: own?.signIn ? 'signIn' : agentBinary() ? 'closed' : 'missing' }
+}
 
 /** One call to the agent; an error carries the agent's own message. */
 async function call(hub, method, body = {}, ms = 60_000) {
@@ -569,9 +692,15 @@ async function main() {
   }
   out({ type: 'bridge.started', pid: process.pid, codex_pid: null })
 
-  hub = hubOf()
-  if (!hub) return fail('Antigravity is not running. Open the Antigravity app (signed in), then run it again.', 'antigravityNotRunning')
-  out({ type: 'partner.version', partner: 'gemini', version: String(hub.lsVersion ?? '') })
+  const found = await agentFor()
+  hub = found.hub
+  if (!hub) {
+    if (found.why === 'signIn') return fail('Antigravity is signed out. Open the Antigravity app once and sign in with your Google account; after that Gemini runs without it.', 'antigravitySignedOut')
+    if (found.why === 'missing') return fail('Gemini runs through the Antigravity app, which is not installed here. Install it and sign in once.', 'antigravityMissing')
+    return fail("Antigravity's agent would not start, and the app is not running. Open Antigravity, then run it again.", 'antigravityNotRunning')
+  }
+  if (hub.stop) process.on('exit', () => hub.stop())
+  out({ type: 'partner.version', partner: 'gemini', version: String(hub.lsVersion ?? ''), own: Boolean(hub.own) })
 
   let models = []
   try {
@@ -616,6 +745,13 @@ async function main() {
 
   // The turn: its steps as they come, until Antigravity says the conversation is idle.
   let idle = false
+  /** Whether the turn's steps say it is over: nothing running, and Gemini's last word is not a tool call. */
+  const settled = async () => {
+    const steps = ((await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000).catch(() => ({}))).steps ?? []).slice(firstStep)
+    const busy = steps.some(s => !DONE.has(String(s.status)))
+    const lastWord = [...steps].reverse().find(s => s.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE')
+    return steps.length > 1 && !busy && Boolean(lastWord) && !(bodyOf(lastWord).toolCalls ?? []).length
+  }
   const waiting = (async () => {
     while (!idle && !stopping) {
       try {
@@ -623,8 +759,12 @@ async function main() {
         if (!r.timedOut) idle = true
       } catch (err) {
         if (err.kind === 'antigravityNotRunning') {
-          lastError = 'Antigravity closed during the run'
+          lastError = "Antigravity's agent stopped during the run"
           idle = true
+        } else if (/agent state closed/i.test(String(err.message))) {
+          // The turn ended before the wait began: its state is closed once it is done.
+          idle = await settled()
+          if (!idle) await new Promise(done => setTimeout(done, 1000))
         } else await new Promise(done => setTimeout(done, 2000))
       }
     }
