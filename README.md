@@ -2,15 +2,16 @@
 
 # Claudex
 
-**Claude and Codex, working together from Claude Code.**
+**Claude, Codex and Gemini, working together from Claude Code.**
 
 Reviews and second opinions, councils that score the work until it's ready, tasks in their own worktree, build loops, shared jobs and pictures:<br>
-Codex on your ChatGPT plan, brought into Claude Code, live in the chat.
+Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, brought into Claude Code, live in the chat.
 
-[![version](https://img.shields.io/badge/version-2.9.0-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
+[![version](https://img.shields.io/badge/version-3.0.0-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
 [![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.169-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
+[![Gemini](https://img.shields.io/badge/Gemini-through_Antigravity-4C9DFF?style=flat-square)](#gemini-too)
 [![license](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![platforms](https://img.shields.io/badge/platform-macOS_%7C_Windows-555?style=flat-square)](#requirements)
 [![node](https://img.shields.io/badge/node-%E2%89%A520-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
@@ -31,10 +32,24 @@ Codex on your ChatGPT plan, brought into Claude Code, live in the chat.
 ## What it does
 
 You talk to Claude as usual. When you want a second pair of eyes or a second pair of hands,
-ask Claude to bring in Codex. You can watch the two of them work together on a little
+ask Claude to bring in Codex, Gemini, or both. You can watch them work together on a little
 stage above the prompt.
 
 <table>
+<tr>
+<td colspan="2" valign="top">
+
+### ✨ Gemini, too
+Say **"ask Gemini"**, **"have both review it"** or **"GPT and Gemini, build it side by side"**.
+Gemini (Google's, on your own Google plan) runs through the **Antigravity app's own agent**, and
+works everywhere Codex does: reviews, questions, plans, tasks in their own worktree, councils,
+notes and side questions mid-run. With **both**, each reviews on its own and you get two answers to
+weigh; a joint review becomes three looks; each builds its own version of a task and Claude keeps
+the better one; and a council seats all three. Pick who works by default, and Gemini's model, in
+the pane (Gemini 4 Hydrogen, high, to start). Gemini has a companion of its own on the stage: Gem.
+
+</td>
+</tr>
 <tr>
 <td colspan="2" valign="top">
 
@@ -277,6 +292,20 @@ read and why it flagged each finding. The findings stay open until a recheck or 
 </details>
 
 <details>
+<summary><b>Bring in Gemini, or both</b></summary>
+
+```text
+Ask Gemini to review my uncommitted changes.
+Have both GPT and Gemini review it, and tell me where they agree.
+Let Codex and Gemini each build the retry logic, then keep the better version.
+Council this with both of them until all three of you give it 9/10.
+```
+
+Claude picks who by your words; without a word for it, your default partner from the pane does
+the work. Gemini needs the Antigravity app open.
+</details>
+
+<details>
 <summary><b>Hold a council</b></summary>
 
 ```text
@@ -362,7 +391,8 @@ Stop Codex.
 | Needs | Details |
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
-| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 2.8 is checked with Codex 0.164 to 0.169 |
+| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.169 |
+| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in with your Google account and open while Gemini works. Claudex 3.0 is checked with Antigravity's agent 2.32 |
 | **Node.js** | 20 or newer |
 | **git** | Any recent version |
 
@@ -460,6 +490,21 @@ Codex version gives one yet; then nothing is shown.
 </details>
 
 <details>
+<summary><b>How does Gemini work with Claudex?</b></summary>
+
+Through the Antigravity app you already use: Claudex talks to Antigravity's own agent on your
+computer (the one its window drives), so Gemini runs on your Google plan with the models
+Antigravity offers you. Keep Antigravity open while Gemini works; if it's closed, Claudex says so
+and starts nothing. Reviews run in Antigravity's research-only mode and sandbox, and tasks in a
+worktree of their own, so nothing reaches your files until Claude applies it, as with Codex.
+Gemini's conversations also show in Antigravity's own history, titled "Claudex: …".
+
+A side question to a running Gemini round is answered by the same model from a snapshot of
+Gemini's work so far, because Antigravity can't copy a conversation mid-turn; Codex answers its
+own from a copy of its live conversation. Gemini's quota shows in the pane's Usage & settings.
+</details>
+
+<details>
 <summary><b>Where is the Codex mascot from?</b></summary>
 
 The Codex companion on the stage is cut from the Codex desktop app's own artwork on your
@@ -511,7 +556,9 @@ know, and the run carries on either way.
 hooks/register.tsx           the mod: tools, cards, band, pane
 hooks/art.ts, duet.ts        the stage and its drawings
 hooks/council.ts             the council's board: the paddles and the climb
+hooks/gemini-art.ts          Gem, Gemini's companion on the stage
 scripts/                     Node helpers: Codex app server, tasks, worktrees, images, smoke test
+scripts/antigravity*.mjs     Gemini: the bridge to Antigravity's agent, and its probe
 schemas/                     JSON schemas for Codex's structured replies
 types/index.d.ts             the mod API types
 tests/                       tests, run with Claude Code's mod test runner

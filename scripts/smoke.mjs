@@ -1,5 +1,6 @@
 // A smoke test against the real Codex, for after the Codex app updates: does
-// this Codex still take everything the mod sends? Prints PASS/FAIL lines and
+// this Codex still take everything the mod sends? It also asks Antigravity, for
+// Gemini, when it is running. Prints PASS/FAIL lines and
 // exits non-zero when anything fails. Runs on Windows and macOS alike.
 //
 //   node scripts/smoke.mjs            no model runs, no quota: version (and whether it is newer than the
@@ -222,6 +223,17 @@ async function main() {
       await again.request('thread/archive', { threadId: thread })
       again.close()
     }
+  }
+  // Gemini, through the Antigravity app: whether it runs and is signed in, and the models it offers (no model runs).
+  try {
+    const probed = spawnSync(process.execPath, [join(here, 'antigravity-probe.mjs')], { encoding: 'utf8', timeout: 60_000, windowsHide: true })
+    const g = JSON.parse((probed.stdout ?? '').trim().split(/\r?\n/).pop() || '{}')
+    if (g.ok === false) fail('Antigravity (Gemini)', g.error ?? 'no answer')
+    else if (!g.running) notes.push(g.installed === false ? 'Antigravity is not installed: Gemini is not available here (it is optional).' : 'Antigravity is not running: open it and run this again to check Gemini too.')
+    else if (!g.signedIn) fail('Antigravity (Gemini) signed in', 'open Antigravity and sign in with your Google account')
+    else pass('Antigravity (Gemini)', `agent ${g.version}${g.plan ? ` · ${g.plan}` : ''} · ${(g.models ?? []).map(m => m.id).join(', ')}`)
+  } catch (err) {
+    notes.push(`Antigravity could not be asked: ${err instanceof Error ? err.message : String(err)}`)
   }
   try {
     rmSync(scratch, { recursive: true, force: true })

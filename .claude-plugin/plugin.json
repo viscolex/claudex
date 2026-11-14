@@ -1,7 +1,7 @@
 {
   "name": "claudex",
-  "version": "2.9.0",
-  "description": "Claudex: Claude and Codex, working together from Claude Code. Reviews and second opinions, councils that score the work until it is ready, tasks in their own worktree, and pictures, with live cards in the chat and one Claudex pane.",
+  "version": "3.0.0",
+  "description": "Claudex: Claude, Codex and Gemini, working together from Claude Code. Reviews and second opinions, councils that score the work until it is ready, tasks in their own worktree, one partner or both side by side, and pictures, with live cards in the chat and one Claudex pane.",
   "author": {
     "name": "Andrej Safranovic"
   },
