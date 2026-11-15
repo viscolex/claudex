@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { asideAnswer, clampScore, councilState } from '../hooks/register'
+import { CONSULTS_BUDGET, asideAnswer, clampScore, councilState, fitBudget, listSize } from '../hooks/register'
 import type { CodexConsult } from '../types'
 
 const ASK = 'mcp__claudex__ask'
@@ -3088,4 +3088,101 @@ test('a council of three keeps both partners\' scores when their writes keep col
   expect(reveal).not.toContain('written by another')
   expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
   expect(reveal).toMatch(/Codex \(gpt-6\.1-sol\): \d+(\.\d)?\/10/)
+})
+
+/** A long council's rounds, as chats keep them: its prompts, steps and findings, about `kb` thousand characters a round. */
+function longCouncil(thread: string, twin: string | undefined, rounds: number, kb: number, extra: Record<string, unknown> = {}) {
+  const at = Date.now() - 3_600_000
+  return Array.from({ length: rounds }, (_, i) => ({
+    id: i ? `${thread}-${i + 1}` : thread,
+    thread,
+    round: i + 1,
+    kind: 'council',
+    from: 'claude',
+    title: `Film ${thread}`,
+    request: 'Score the film.',
+    model: 'gpt-6.1-sol',
+    effort: 'high',
+    background: true,
+    status: 'done',
+    sent: 'p'.repeat(kb * 400),
+    steps: Array.from({ length: 60 }, (_, k) => ({ item: `s${k}`, verb: 'read', text: 't'.repeat(kb * 8), at, done: true })),
+    files: [],
+    findings: [{ id: `F${i + 1}`, severity: 'medium', title: 'Pacing', detail: 'd'.repeat(kb * 80), state: 'open' }],
+    responses: [],
+    createdAt: at + i * 60_000 + thread.charCodeAt(0) * 1000,
+    finishedAt: at + i * 60_000 + 30_000 + thread.charCodeAt(0) * 1000,
+    ...(twin ? { twin } : {}),
+    ...extra,
+  })) as unknown as CodexConsult[]
+}
+
+test('the rounds list keeps to its budget: finished rounds slim first, then whole threads go, a pair together, never a running or pinned one', () => {
+  const list = [
+    ...longCouncil('AAAA', 'BBBB', 6, 60),
+    ...longCouncil('BBBB', 'AAAA', 6, 60),
+    ...longCouncil('CCCC', 'DDDD', 6, 60),
+    ...longCouncil('DDDD', 'CCCC', 6, 60),
+    ...longCouncil('EEEE', undefined, 6, 60, { pinned: true }),
+    ...longCouncil('FFFF', undefined, 5, 60),
+  ]
+  // The newest round of FFFF still runs.
+  ;(list[list.length - 1] as { status: string }).status = 'thinking'
+  expect(listSize(list)).toBeGreaterThan(2_000_000)
+  const fitted = fitBudget(list, 1_500_000)
+  expect(listSize(fitted)).toBeLessThanOrEqual(1_500_000)
+  const threads = new Set(fitted.map(c => c.thread))
+  expect(threads.has('EEEE')).toBe(true)
+  expect(threads.has('FFFF')).toBe(true)
+  // A pair's halves go or stay together.
+  expect(threads.has('AAAA')).toBe(threads.has('BBBB'))
+  expect(threads.has('CCCC')).toBe(threads.has('DDDD'))
+  // Slimmed: finished rounds lose the prompt they were sent and keep their last steps, cut short; results stay whole.
+  const done = fitted.filter(c => c.status === 'done')
+  expect(done.some(c => c.sent === undefined && c.steps.length <= 16 && c.steps.every(s => s.text.length <= 240))).toBe(true)
+  expect(done.every(c => c.findings.length === 1 && (c.findings[0] as { detail: string }).detail.length === 60 * 80)).toBe(true)
+  // The running round keeps its prompt and steps.
+  const live = fitted.find(c => c.status === 'thinking') as CodexConsult
+  expect(live.sent?.length).toBe(60 * 400)
+  expect(live.steps.length).toBe(60)
+  // A list that fits is left as it is.
+  const small = longCouncil('GGGG', undefined, 2, 5)
+  expect(fitBudget(small, CONSULTS_BUDGET)).toBe(small)
+})
+
+test('councils go on when other chats\' long councils would take memory past the engine\'s 4 MiB limit', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  // What the rounds' list was written at, its biggest.
+  let biggest = 0
+  on('state.set', { plugin: 'claudex', key: 'consults' }, async (_: unknown, e: any, next: (e: any) => Promise<any>) => {
+    biggest = Math.max(biggest, JSON.stringify(e.value).length)
+    return next(e)
+  })
+  const at = Date.now()
+  for (const [chat, pairs] of [
+    ['chat-b', [['B1AA', 'B1GG'], ['B2AA', 'B2GG']]],
+    ['chat-c', [['C1AA', 'C1GG'], ['C2AA', 'C2GG']]],
+  ] as const) {
+    const items = pairs.flatMap(([codex, gemini]) => [
+      ...longCouncil(codex, gemini, 8, 75, { chat, cwd: 'C:\\repo', at }),
+      ...longCouncil(gemini, codex, 8, 75, { chat, cwd: 'C:\\repo', at, partner: 'gemini' }),
+    ])
+    w.files.set(`C:\\Users\\tester\\.claude\\claudex\\chat-${chat}.json`, {
+      text: JSON.stringify({ chat: { id: chat, title: `Film ${chat}`, cwd: 'C:\\repo', beat: at }, items, gone: {}, stops: {} }),
+      mtimeMs: 1,
+    })
+  }
+  // Together, the two chats' councils are past the engine's limit.
+  expect([...w.files].filter(([p]) => /chat-chat-[bc]\.json$/.test(p)).reduce((n, [, f]) => n + f.text.length, 0)).toBeGreaterThan(4_194_304)
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Score the new film.', target: 9 } as never))
+  expect(started).toMatch(/Council \w{4} sits/)
+  expect(biggest).toBeGreaterThan(0)
+  expect(biggest).toBeLessThanOrEqual(CONSULTS_BUDGET + 200_000)
+  // The pane still lists the newest of the others' councils.
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.select({ key: 'pick-scope', value: 'all' })
+  expect((await pane.findAll({})).filter(x => /^thread-open-|^council-/.test(String(x.key))).length).toBeGreaterThan(0)
+  await pane.unmount()
 })

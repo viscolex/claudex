@@ -1393,6 +1393,106 @@ export async function find($: Engine, id: string) {
   return (await all($)).find(c => c.id === id)
 }
 
+// ---------------------------------------------------------------------------
+// Room: the engine refuses a stored value, or a file written, over 4 MiB (4,194,304 characters of JSON).
+// Long councils of three in several chats at once filled the rounds' list past it, and every call that
+// wrote it was refused until a restart. So the list, and each chat's file, keep to a budget by size.
+
+/** What the rounds' list in memory keeps to, as JSON, after each merge with the other chats. */
+export const CONSULTS_BUDGET = 2_800_000
+/** Past this a write makes room before it goes, so it is never refused (the merge keeps the list near its budget). */
+export const CONSULTS_HARD = 3_800_000
+/** What a chat's own file keeps to. */
+export const CHAT_FILE_BUDGET = 3_000_000
+/** A slimmed round's steps: its last few, each cut short. */
+const SLIM_STEPS = 16
+const SLIM_STEP_TEXT = 240
+
+/** Each round's size as JSON, worked out once per version (a round that did not change is the same object). */
+const sizeOf = new WeakMap<Consult, number>()
+function roundSize(c: Consult) {
+  let n = sizeOf.get(c)
+  if (n === undefined) {
+    n = JSON.stringify(c).length
+    sizeOf.set(c, n)
+  }
+  return n
+}
+
+/** A list's size as JSON. */
+export function listSize(list: Consult[]) {
+  let n = 2
+  for (const c of list) n += roundSize(c) + 1
+  return n
+}
+
+/**
+ * A finished round, kept lean: without the prompt it was sent (only a queued, failed or stopped round runs
+ * from it again) and with only its last steps, each cut short. Its result, findings and scores stay whole.
+ */
+function slim(c: Consult): Consult {
+  if (c.status !== 'done') return c
+  const long = c.steps.length > SLIM_STEPS || c.steps.some(s => s.text.length > SLIM_STEP_TEXT || s.item.length > 80)
+  if (c.sent === undefined && !long) return c
+  const { sent: _sent, ...rest } = c
+  return { ...rest, steps: c.steps.slice(-SLIM_STEPS).map(s => ({ ...s, text: cut(s.text, SLIM_STEP_TEXT), item: s.item.slice(0, 80) })) }
+}
+
+/**
+ * The list within a budget, as JSON: unchanged when it fits. Else finished rounds slim down, oldest first,
+ * and if that is not enough, whole threads that run nowhere and are not pinned leave, oldest first, other
+ * projects' and other chats' before this chat's, a council of three's or a pair's two halves together.
+ * What leaves memory stays in its chat's file; nothing is deleted. `slimming: false` only drops threads (a
+ * write between merges: a slimmed copy would read as a change made here and be shared as one).
+ */
+export function fitBudget(list: Consult[], budget: number, slimming = true): Consult[] {
+  let size = listSize(list)
+  if (size <= budget) return list
+  let out = list
+  if (slimming) {
+    const swap = new Map<string, Consult>()
+    for (const c of [...out].sort((a, b) => a.createdAt - b.createdAt)) {
+      if (size <= budget) break
+      const lean = slim(c)
+      if (lean === c) continue
+      size += roundSize(lean) - roundSize(c)
+      swap.set(c.id, lean)
+    }
+    if (swap.size) out = out.map(c => swap.get(c.id) ?? c)
+    if (size <= budget) return out
+  }
+  // Threads, a pair's two halves as one.
+  const heads = new Map<string, Consult>()
+  for (const c of out) if (!heads.has(c.thread) || c.round < (heads.get(c.thread) as Consult).round) heads.set(c.thread, c)
+  const groupOf = (thread: string) => {
+    const twin = heads.get(thread)?.twin
+    return twin && heads.has(twin) ? [thread, twin].sort().join('+') : thread
+  }
+  const groups = new Map<string, Consult[]>()
+  for (const c of out) {
+    const g = groupOf(c.thread)
+    const rs = groups.get(g)
+    if (rs) rs.push(c)
+    else groups.set(g, [c])
+  }
+  const stays = (rs: Consult[]) => rs.some(c => WAITING.has(c.status) || c.draining || c.pinned)
+  const rank = (rs: Consult[]) => [inThisProject(rs[0]) ? 1 : 0, rs.some(inThisChat) ? 1 : 0, Math.max(...rs.map(c => c.finishedAt ?? c.createdAt))]
+  const order = [...groups.entries()]
+    .filter(([, rs]) => !stays(rs))
+    .sort(([, a], [, b]) => {
+      const x = rank(a)
+      const y = rank(b)
+      return (x[0] as number) - (y[0] as number) || (x[1] as number) - (y[1] as number) || (x[2] as number) - (y[2] as number)
+    })
+  const drop = new Set<string>()
+  for (const [g, rs] of order) {
+    if (size <= budget) break
+    drop.add(g)
+    for (const c of rs) size -= roundSize(c) + 1
+  }
+  return drop.size ? out.filter(c => !drop.has(groupOf(c.thread))) : out
+}
+
 /** The rounds' writes in flight: each waits for the one before, so the mod's own writers never race. */
 let consultsWrites: Promise<unknown> = Promise.resolve()
 
@@ -1407,7 +1507,11 @@ export function writeConsults($: Engine, fn: (list: Consult[]) => Consult[]): Pr
   const run = async () => {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await update($, consults, fn)
+        // Never past the engine's limit: a write that would be makes room first (threads only; the merge slims).
+        return await update($, consults, list => {
+          const next = fn(list)
+          return listSize(next) > CONSULTS_HARD ? fitBudget(next, CONSULTS_BUDGET, false) : next
+        })
       } catch (err) {
         if (attempt >= 5 || !/written by another/i.test(message(err))) throw err
         await new Promise<void>(done => $.clock.after(40 * 2 ** attempt + Math.floor(Math.random() * 40), () => done()))
@@ -2542,7 +2646,8 @@ export async function persist($: Engine) {
   const pinned = new Set(list.filter(c => c.pinned).map(c => c.thread))
   const threads = [...new Set(list.map(c => c.thread))].filter(t => !pinned.has(t)).slice(0, KEEP_THREADS)
   const kept = list.filter(c => pinned.has(c.thread) || threads.includes(c.thread)).map(c => ({ ...c, steps: c.steps.slice(-60) }))
-  await $.store.set('consults', kept)
+  // The store holds 4 MiB in all, pictures too.
+  await $.store.set('consults', fitBudget(kept, CHAT_FILE_BUDGET - 500_000))
 }
 
 export async function anyRunning($: Engine) {
@@ -2796,6 +2901,11 @@ async function mergeChats($: Engine, first: boolean) {
   const pinned = new Set(merged.filter(c => c.pinned).map(c => c.thread))
   const threads = new Set([...new Set(merged.map(c => c.thread))].filter(t => !pinned.has(t)).slice(0, KEEP_THREADS))
   merged = merged.filter(c => pinned.has(c.thread) || threads.has(c.thread))
+  // Within the budget by size too: long councils fill memory long before 40 threads do.
+  const whole = merged
+  merged = fitBudget(merged, CONSULTS_BUDGET)
+  const kept_ = new Set(merged.map(c => c.id))
+  const roomed = new Set(whole.filter(c => !kept_.has(c.id)).map(c => c.id))
   // A run whose chat went quiet has gone with it.
   merged = merged.map(c =>
     !ours(c) && at - (known[c.chat as string]?.beat ?? 0) > CHAT_QUIET_MS
@@ -2842,6 +2952,8 @@ async function mergeChats($: Engine, first: boolean) {
   for (const [id, c] of shared.mine) {
     const won = byId.get(id)
     if (won?.at === c.at) continue
+    // Out of memory for room only: this chat's file still keeps it.
+    if (!won && roomed.has(id)) continue
     // The run's own chat keeps its record (another's newer pin or name, with this chat's run state), so the next merge still finds its owner.
     if (won && c.chat === shared.me) shared.mine.set(id, won)
     else shared.mine.delete(id)
@@ -2852,7 +2964,8 @@ async function mergeChats($: Engine, first: boolean) {
     shared.titledAt = at
     shared.info.title = await chatTitle($)
   }
-  const items = [...shared.mine.values()].map(kept)
+  // This chat's file within its budget too (the engine refuses a file over 4 MiB): its oldest finished rounds slim first.
+  const items = fitBudget([...shared.mine.values()].map(kept).sort((a, b) => b.createdAt - a.createdAt), CHAT_FILE_BUDGET)
   const body = JSON.stringify({ chat: { ...shared.info, beat: 0 }, items, gone: shared.gone, stops: shared.stops })
   const running = items.some(c => WAITING.has(c.status) || c.draining)
   if (body !== shared.wrote || (running && at - shared.beatAt > 8000)) {
