@@ -4,7 +4,7 @@
 // built-in tools.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -47,6 +47,40 @@ export const PICTURE_BYTES = 1_500_000
 /** The copy's longest side and most bytes. */
 const PICTURE_SIDE = 2048
 const PICTURE_BUDGET = 900_000
+/** Where the copies live, and how long and how much of them are kept: a copy not sent for a week goes, and past 300 MB the least recently sent go first. */
+const SENT_DIR = join(home, '.claude', 'claudex', 'sent')
+const SENT_DAYS = 7
+const SENT_BYTES = 300 * 1024 * 1024
+
+/** Clears out old copies: those not sent for a week, then the least recently sent until the folder is under 300 MB. */
+export function pruneSent(now = Date.now()) {
+  let files = []
+  try {
+    files = readdirSync(SENT_DIR)
+      .filter(n => n.endsWith('.jpg'))
+      .map(n => {
+        const p = join(SENT_DIR, n)
+        const st = statSync(p)
+        return { p, at: st.mtimeMs, bytes: st.size }
+      })
+  } catch {
+    return { removed: 0, kept: 0, bytes: 0 }
+  }
+  const gone = new Set()
+  for (const f of files) if (now - f.at > SENT_DAYS * 86_400_000) gone.add(f)
+  let total = files.filter(f => !gone.has(f)).reduce((n, f) => n + f.bytes, 0)
+  for (const f of files.filter(x => !gone.has(x)).sort((a, b) => a.at - b.at)) {
+    if (total <= SENT_BYTES) break
+    gone.add(f)
+    total -= f.bytes
+  }
+  for (const f of gone) {
+    try {
+      rmSync(f.p, { force: true })
+    } catch {}
+  }
+  return { removed: gone.size, kept: files.length - gone.size, bytes: total }
+}
 
 /**
  * The pictures as a model is sent them: each over PICTURE_BYTES as a JPEG copy at most 2048 px on its longest
@@ -73,9 +107,11 @@ export function compactPictures(paths) {
       continue
     }
     const key = createHash('sha1').update(`${path}|${size}|${mtime}`).digest('hex').slice(0, 16)
-    const copy = join(home, '.claude', 'claudex', 'sent', `${key}.jpg`)
+    const copy = join(SENT_DIR, `${key}.jpg`)
     try {
-      if (!existsSync(copy)) {
+      // A copy sent again counts as fresh, so the cleanup keeps what is in use.
+      if (existsSync(copy)) utimesSync(copy, new Date(), new Date())
+      else {
         mkdirSync(dirname(copy), { recursive: true })
         if (windows) {
           const script = join(dirname(fileURLToPath(import.meta.url)), 'thumb.ps1')
@@ -93,6 +129,7 @@ export function compactPictures(paths) {
     } catch {}
     out.push({ path, bytes: size, from: path })
   }
+  if (out.some(x => x.path !== x.from)) pruneSent()
   return out
 }
 
