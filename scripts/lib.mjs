@@ -3,9 +3,11 @@
 // the same on Windows and macOS; where the systems differ, each takes its own
 // built-in tools.
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const windows = process.platform === 'win32'
 export const mac = process.platform === 'darwin'
@@ -38,6 +40,65 @@ export function flags(argv = process.argv.slice(2)) {
 /** The one JSON line a helper prints. */
 export function print(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`)
+}
+
+/** A picture over this is sent as a smaller JPEG copy: models see it as well, and a conversation's pictures add up. */
+export const PICTURE_BYTES = 1_500_000
+/** The copy's longest side and most bytes. */
+const PICTURE_SIDE = 2048
+const PICTURE_BUDGET = 900_000
+
+/**
+ * The pictures as a model is sent them: each over PICTURE_BYTES as a JPEG copy at most 2048 px on its longest
+ * side and about 900 KB (System.Drawing on Windows, sips on a Mac), kept in ~/.claude/claudex/sent and made once
+ * per version of the file; the rest as they are. A conversation keeps every earlier round's pictures, and
+ * OpenAI takes at most 512 MiB of pictures in one request: seven rounds of 5-8 MB screenshots went past it.
+ * A picture that cannot be copied (another system, a format the tools do not read) goes as it is.
+ */
+export function compactPictures(paths) {
+  const out = []
+  for (const path of paths) {
+    let size = 0
+    let mtime = 0
+    try {
+      const st = statSync(path)
+      size = st.size
+      mtime = st.mtimeMs
+    } catch {
+      out.push({ path, bytes: 0, from: path })
+      continue
+    }
+    if (size <= PICTURE_BYTES || !(windows || mac)) {
+      out.push({ path, bytes: size, from: path })
+      continue
+    }
+    const key = createHash('sha1').update(`${path}|${size}|${mtime}`).digest('hex').slice(0, 16)
+    const copy = join(home, '.claude', 'claudex', 'sent', `${key}.jpg`)
+    try {
+      if (!existsSync(copy)) {
+        mkdirSync(dirname(copy), { recursive: true })
+        if (windows) {
+          const script = join(dirname(fileURLToPath(import.meta.url)), 'thumb.ps1')
+          const spec = Buffer.from(JSON.stringify([{ name: 'sent', out: copy, max: PICTURE_SIDE, quality: 88, budget: PICTURE_BUDGET, floor: 62, shrink: true }]), 'utf8').toString('base64')
+          run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-In', path, '-Spec', spec], { timeout: 60_000 })
+        } else {
+          run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '84', '-Z', String(PICTURE_SIDE), path, '--out', copy], { timeout: 60_000 })
+        }
+      }
+      const bytes = statSync(copy).size
+      if (bytes > 0 && bytes < size) {
+        out.push({ path: copy, bytes, from: path })
+        continue
+      }
+    } catch {}
+    out.push({ path, bytes: size, from: path })
+  }
+  return out
+}
+
+/** Whether a failure is a request over OpenAI's limit on pictures (a conversation that kept too many of them). */
+export function picturesOverLimit(text) {
+  return /image data[^.]*exceeds|byte limit for a single|too many images/i.test(String(text ?? ''))
 }
 
 /** Runs a command: its exit code, its output and its error output. */

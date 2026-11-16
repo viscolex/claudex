@@ -113,6 +113,8 @@ function world(
     failKind?: { kind: string; message: string }
     /** A round that carries on a thread finds it cannot be opened again (another model provider), once. */
     resumeFails?: boolean
+    /** A round on its own thread fails once: the thread has collected more pictures than one request carries. */
+    picturesOver?: boolean
     /** The account holds a free usage reset. */
     resets?: boolean
     /** Codex's score in each council round, in order (7 then 9 when not given). */
@@ -392,6 +394,10 @@ function world(
       const compared = opts.disagree ? { ...COMPARED, matches: [{ ...COMPARED.matches[0], position: 'disagree', text: 'Not the same: end() already clears it.' }] } : COMPARED
       yield line({ type: 'item.completed', item: { id: 'k1', type: 'agent_message', text: JSON.stringify(compared) } })
       yield line({ type: 'turn.completed', usage: { input_tokens: 50000, cached_input_tokens: 45000, output_tokens: 300, reasoning_output_tokens: 100 } })
+    } else if (argv.includes(' -Thread ') && opts.picturesOver && !resumeFailed) {
+      resumeFailed = true
+      yield line({ type: 'turn.failed', error: { message: '{ "error": { "code": "invalid_value", "message": "Total image data in \'input\' exceeds the 536870912 byte limit for a single /v1/responses request.", "param": "input", "type": "invalid_request_error" } }', kind: 'badRequest' } })
+      return { value: { code: 1, signal: null } }
     } else if (argv.includes(' -Thread ') && opts.resumeFails && !resumeFailed) {
       resumeFailed = true
       yield line({ type: 'turn.failed', error: { message: 'This thread was started with another model provider', kind: 'resume', resume: 'modelProviderMismatch' } })
@@ -3185,4 +3191,21 @@ test('councils go on when other chats\' long councils would take memory past the
   await pane.select({ key: 'pick-scope', value: 'all' })
   expect((await pane.findAll({})).filter(x => /^thread-open-|^council-/.test(String(x.key))).length).toBeGreaterThan(0)
   await pane.unmount()
+})
+
+test('a conversation that has collected more pictures than one request carries goes on in a fresh thread, told what it was', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { picturesOver: true })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  w.gates.review?.open()
+  const first = await $.tool.call({ tool: ASK, tool_use_id: 'tu-first', request: 'Review the cache change.', title: 'Cache change', wait: true } as never)
+  const thread = String((first as { result?: unknown }).result).match(/conversation (\w{4})/)?.[1] as string
+  const before = w.spawns.length
+  const again = String(((await $.tool.call({ tool: ASK, tool_use_id: 'tu-again', reply_to: thread, request: 'And now?', wait: true } as never)) as { result?: unknown }).result)
+  const runs = w.spawns.slice(before)
+  // Once on its own thread (over the limit), then afresh, with what the conversation was.
+  expect(runs.length).toBe(2)
+  expect(runs[0]).toContain('-Thread')
+  expect(runs[1]).not.toContain('-Thread')
+  expect(JSON.parse(w.inputs.at(-1) ?? '{}').prompt).toContain('carries on an earlier conversation with you')
+  expect(again).not.toContain('byte limit')
 })

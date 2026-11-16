@@ -1563,6 +1563,9 @@ export function costWords(cost: { credits: number | null; usd: number | null } |
   return ''
 }
 
+/** A request over OpenAI's limit on pictures: a conversation that kept too many of them. */
+const PICTURES_OVER = /image data[^.]*exceeds|byte limit for a single|too many images/i
+
 /**
  * What a conversation was so far, for a round that has to start a fresh Codex thread (its own could not be
  * opened again): the brief, the findings and their state, and Codex's last answer.
@@ -3811,6 +3814,19 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     // starts a fresh thread instead, told what the conversation so far was, rather than failing.
     if (outcome.kind === 'resume' && !final && !outcome.cancelled && !stopping.has(id) && ready.codexThread) {
       const why = gem ? 'Antigravity no longer has this conversation' : outcome.resume?.startsWith('modelProvider') ? "Codex's model provider changed since this conversation began" : 'Codex no longer has this conversation'
+      const fresh: Consult = { ...ready, codexThread: undefined }
+      await apply(c => ({
+        ...c,
+        codexThread: undefined,
+        restarted: why,
+        notices: [...(c.notices ?? []), { kind: 'restarted', text: `${why}, so this round started a fresh one with a summary of it.`, at: Date.now() }].slice(-6),
+      }))
+      outcome = await runCodex($, id, argvFor(fresh, codex, $.plugin.root, tier), cwd, envelopeFor(fresh, `${recapOf(await all($), ready)}\n\n${prompt}`), events)
+    }
+    // The conversation has collected more pictures than one request to OpenAI carries (512 MiB: every earlier
+    // round's pictures go with each request): the round goes on in a fresh conversation, told what it was so far.
+    if (!gem && outcome.failure && PICTURES_OVER.test(outcome.failure) && !final && !outcome.cancelled && !stopping.has(id) && ready.codexThread) {
+      const why = 'This conversation had collected more pictures than one request to Codex can carry'
       const fresh: Consult = { ...ready, codexThread: undefined }
       await apply(c => ({
         ...c,
@@ -14311,7 +14327,7 @@ export const register: Register = (on, options) => {
           evidence: { type: 'string', description: 'Output that shows the problem: a failing command, a stack trace, a log excerpt.' },
           url: { type: 'string', description: 'Visual reviews: the page to look at (e.g. http://localhost:3000/pricing).' },
           before_url: { type: 'string', description: 'Visual reviews: the same page as it was, to compare (e.g. the live site).' },
-          images: { type: 'array', items: { type: 'string' }, description: 'Screenshots or other pictures for Codex to look at (paths).' },
+          images: { type: 'array', items: { type: 'string' }, description: 'Screenshots or other pictures for Codex to look at (paths). Pictures: send each round only its new ones (a conversation already keeps the earlier ones); a few well-chosen frames beat many, and a contact sheet beats a folder. Over 1.5 MB, Claudex sends a JPEG copy at most 2048 px.' },
           go_ahead: {
             type: 'boolean',
             description: 'The user agreed to go ahead after a warning (Codex usage at 90% or more, or a very large change), or to keep going after a build loop check-in.',
@@ -14348,7 +14364,7 @@ export const register: Register = (on, options) => {
           title: { type: 'string', description: 'A short name (up to ~60 characters), shown on the card and in the pane.' },
           context: { type: 'string', description: 'Background Codex cannot see: constraints from the user, decisions made, what to avoid.' },
           files: { type: 'array', items: { type: 'string' }, description: 'Files to start from (repo-relative).' },
-          images: { type: 'array', items: { type: 'string' }, description: 'Screenshots or other pictures for Codex to look at (paths).' },
+          images: { type: 'array', items: { type: 'string' }, description: 'Screenshots or other pictures for Codex to look at (paths). Pictures: send each round only its new ones (a conversation already keeps the earlier ones); a few well-chosen frames beat many, and a contact sheet beats a folder. Over 1.5 MB, Claudex sends a JPEG copy at most 2048 px.' },
           from_review: {
             type: 'string',
             description: `A Codex conversation (K7Q2) this task follows on from, such as the review whose findings it fixes: Codex starts from that conversation, with what it read and found there. Findings it fixes still need recording with ${TRIAGE}.`,
@@ -14480,7 +14496,7 @@ export const register: Register = (on, options) => {
             type: 'array',
             items: { type: 'string' },
             description:
-              "start and next: your own screenshots (paths), sent to Codex with that round: views or states a plain page load won't show (a menu open, a signed-in page, an error, a step in a flow). Take them again for each next round, since the page has changed.",
+              "start and next: your own screenshots (paths), sent to Codex with that round: views or states a plain page load won't show (a menu open, a signed-in page, an error, a step in a flow). Take them again for each next round, since the page has changed. Pictures: send each round only its new ones (a conversation keeps all earlier rounds' pictures already); a few well-chosen frames beat many, and a contact sheet beats a folder. Over 1.5 MB, Claudex sends a JPEG copy at most 2048 px.",
           },
           context: { type: 'string', description: 'start: background Codex cannot see: constraints from the user, decisions made.' },
           lens: { type: 'string', enum: Object.keys(LENSES), description: 'start: what the council looks hardest at. Default: everything; ux for a page or screenshots.' },

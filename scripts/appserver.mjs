@@ -77,7 +77,7 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { VERSION, flags } from './lib.mjs'
+import { VERSION, compactPictures, flags } from './lib.mjs'
 
 const opts = flags()
 const inbox = opts.inbox
@@ -1179,7 +1179,10 @@ async function main() {
 
   let outputSchema
   if (opts.schema) outputSchema = JSON.parse(readFileSync(opts.schema, 'utf8'))
-  const input = [...images.map(path => ({ type: 'localImage', path })), { type: 'text', text: prompt, text_elements: [] }]
+  // Large pictures go as smaller JPEG copies: the thread keeps every round's, and a request takes 512 MiB of them at most.
+  const sent = compactPictures(images)
+  if (sent.length) out({ type: 'images.sent', count: sent.length, bytes: sent.reduce((n, x) => n + x.bytes, 0), shrunk: sent.filter(x => x.path !== x.from).length })
+  const input = [...sent.map(x => ({ type: 'localImage', path: x.path })), { type: 'text', text: prompt, text_elements: [] }]
   let additionalContext
   const entries = Object.entries(brief.context ?? {}).filter(([, e]) => e && typeof e.value === 'string' && e.value.trim())
   // Untrusted material is labelled with its name (ci_log, stack_trace) so Codex can tell the pieces apart; Codex

@@ -37,7 +37,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, relative } from 'node:path'
-import { flags, home, mac, windows } from './lib.mjs'
+import { compactPictures, flags, home, mac, windows } from './lib.mjs'
 
 const opts = flags()
 const inbox = opts.inbox
@@ -519,22 +519,26 @@ function picturesOf() {
   const named = []
   const left = []
   let bytes = 0
+  // Large pictures as smaller JPEG copies, so more of them fit in a message.
+  const copies = new Map(compactPictures((Array.isArray(list) ? list : []).map(String).filter(p => existsSync(p))).map(x => [x.from, x.path]))
   for (const p of (Array.isArray(list) ? list : []).map(String)) {
     const type = types[extname(p).toLowerCase()]
     if (!type || !existsSync(p)) {
       left.push(`${p} (${type ? 'not found' : 'not a picture Gemini reads'})`)
       continue
     }
+    const file = copies.get(p) ?? p
+    const fileType = types[extname(file).toLowerCase()] ?? type
     let size = 0
     try {
-      size = statSync(p).size
+      size = statSync(file).size
     } catch {}
     if (media.length >= MAX_PICTURES || bytes + size > MAX_PICTURE_BYTES) {
       left.push(`${p} (over what one message can carry)`)
       continue
     }
     bytes += size
-    media.push({ mimeType: type, inlineData: readFileSync(p).toString('base64') })
+    media.push({ mimeType: fileType, inlineData: readFileSync(file).toString('base64') })
     named.push(`${media.length}. ${basename(p)} (${p})`)
   }
   const note = [
