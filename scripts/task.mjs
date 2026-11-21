@@ -4,8 +4,8 @@
 // Then the main checkout's installed dependencies are linked in (see linkDeps)
 // and the project's own checks are listed, so Codex can verify its work.
 // Prints one JSON line.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative } from 'node:path'
 import { flags, git, home, linkDeps, print, unlinkDeps } from './lib.mjs'
 
 /** The project's own checks, as commands Codex can run: package.json scripts first, then other toolchains'. */
@@ -25,7 +25,51 @@ function checksOf(repo) {
   return checks.slice(0, 12)
 }
 
-const { repo, id } = flags()
+/** Folders never copied for a named path: dependencies and version control. */
+const SKIP_DIRS = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', 'target', '.next', 'dist-cache'])
+/** What named paths bring along at most, per file and in all: a new file is committed into the task's base, and worktrees share the repository's object store. */
+const NAMED_FILE_MAX = 50 * 1024 * 1024
+const NAMED_TOTAL_MAX = 500 * 1024 * 1024
+
+/**
+ * The files and folders the task names, copied into the worktree where they are missing: new files over the 5 MB
+ * a stray file may have, and what git ignores or excludes (.gitignore, .git/info/exclude), which a plain copy of
+ * the changes leaves out. Within the repository only; dependencies and .git never; bounded in size.
+ */
+function copyNamed(repo, worktree, names) {
+  const out = { copied: 0, bytes: 0, skipped: [] }
+  const visit = (from, to, rel) => {
+    let stat
+    try {
+      stat = statSync(from)
+    } catch {
+      return
+    }
+    if (stat.isDirectory()) {
+      if (SKIP_DIRS.has(rel.split(/[\/]/).pop())) return
+      for (const name of readdirSync(from)) visit(join(from, name), join(to, name), join(rel, name))
+      return
+    }
+    if (!stat.isFile() || existsSync(to)) return
+    if (stat.size > NAMED_FILE_MAX || out.bytes + stat.size > NAMED_TOTAL_MAX) {
+      out.skipped.push(rel)
+      return
+    }
+    mkdirSync(dirname(to), { recursive: true })
+    copyFileSync(from, to)
+    out.copied++
+    out.bytes += stat.size
+  }
+  for (const name of names) {
+    const from = isAbsolute(name) ? name : join(repo, name)
+    const rel = relative(repo, from)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue
+    visit(from, join(worktree, rel), rel)
+  }
+  return out
+}
+
+const { repo, id, files } = flags()
 try {
   if (!repo || !id) throw new Error('usage: node task.mjs -Repo <repo> -Id <id>')
   // Not under the app's own data folders: Windows redirects a Store app's
@@ -64,13 +108,20 @@ try {
     copied++
   }
 
+  // What the task names, whatever git thinks of it.
+  let named = []
+  try {
+    named = JSON.parse(files || '[]')
+  } catch {}
+  const brought = copyNamed(repo, worktree, Array.isArray(named) ? named.map(String) : [])
+
   git(['-C', worktree, 'add', '-A'])
   git(['-C', worktree, '-c', 'user.name=Codex task', '-c', 'user.email=codex-task@localhost', 'commit', '-q', '--no-verify', '--allow-empty', '-m', 'Codex task base'])
   const head = git(['-C', worktree, 'rev-parse', 'HEAD']).trim().split(/\r?\n/).pop()
 
   // After the base commit, and only what git ignores: the links never reach the task's diff.
   const linked = linkDeps(repo, worktree)
-  print({ ok: true, worktree, base: head, patch: join(patches, `${id}.patch`), carried: copied, linked, checks: checksOf(repo) })
+  print({ ok: true, worktree, base: head, patch: join(patches, `${id}.patch`), carried: copied, named: brought, linked, checks: checksOf(repo) })
 } catch (err) {
   print({ ok: false, error: err instanceof Error ? err.message : String(err) })
 }

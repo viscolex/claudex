@@ -180,6 +180,13 @@ function world(
     // The mod's helpers, which run as Node scripts on every system.
     if (cmd === 'node') {
       const script = String(args[0] ?? '').split(/[\\/]/).pop()
+      // Waits for a side answer's file, as the helper does: it appears in the files once the answer is in.
+      if (script === 'await-file.mjs') {
+        return (async () => {
+          for (let i = 0; i < 400 && !files.has(String(args[1])); i++) await new Promise(done => (globalThis as any).setTimeout(done, 5))
+          return ok(JSON.stringify({ ok: true, found: files.has(String(args[1])) }))
+        })()
+      }
       if (script === 'find-codex.mjs') {
         lookups++
         if (opts.moves && !moved) return ok('{"codex":"C:\\\\v1\\\\codex.exe"}')
@@ -3208,4 +3215,47 @@ test('a conversation that has collected more pictures than one request carries g
   expect(runs[1]).not.toContain('-Thread')
   expect(JSON.parse(w.inputs.at(-1) ?? '{}').prompt).toContain('carries on an earlier conversation with you')
   expect(again).not.toContain('byte limit')
+})
+
+test('news a restart lost on its way to Claude goes again: a failed Gemini task is never left unreported', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on)
+  const at = Date.now()
+  const task = {
+    id: '9CQC',
+    thread: '9CQC',
+    round: 1,
+    kind: 'task',
+    partner: 'gemini',
+    from: 'claude',
+    title: 'Hoarfrost proof 3',
+    request: 'Render proof 3.',
+    model: 'gemini-4-neon',
+    effort: 'xhigh',
+    background: true,
+    status: 'failed',
+    error: 'Gemini stopped (exit 1).',
+    handoff: 'pending',
+    createdAt: at - 600_000,
+    startedAt: at - 600_000,
+    finishedAt: at - 300_000,
+    steps: [],
+    files: [],
+    findings: [],
+    responses: [],
+    chat: 'chat-a',
+    at,
+  }
+  w.files.set('C:\\Users\\tester\\.claude\\claudex\\chat-chat-a.json', { text: JSON.stringify({ chat: { id: 'chat-a', title: '', cwd: 'C:\\repo', beat: at }, items: [task], gone: {}, stops: {} }), mtimeMs: 1 })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('9CQC')); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  const told = w.told.find(t => t.includes('[claudex result 9CQC]')) ?? ''
+  expect(told).toContain('Gemini')
+  expect(told).toContain('exit 1')
+  // Once: a later turn's end does not send it again.
+  const count = w.told.filter(t => t.includes('[claudex result 9CQC]')).length
+  await w.clock.advance(5000)
+  expect(w.told.filter(t => t.includes('[claudex result 9CQC]')).length).toBe(count)
 })

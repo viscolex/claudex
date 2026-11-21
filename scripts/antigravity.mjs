@@ -791,6 +791,26 @@ async function main() {
     const lastWord = [...steps].reverse().find(s => s.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE')
     return steps.length > 1 && !busy && Boolean(lastWord) && !(bodyOf(lastWord).toolCalls ?? []).length
   }
+  /** A fresh agent after the last one stopped mid-turn, told to carry on: whether it took. */
+  let revived = 0
+  const revive = async () => {
+    revived++
+    try {
+      hub.stop?.()
+    } catch {}
+    const again = await agentFor()
+    if (!again.hub) return false
+    hub = again.hub
+    if (hub.stop) process.on('exit', () => hub.stop())
+    try {
+      await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)
+      await call(hub, 'SendUserCascadeMessage', { cascadeId, items: [{ text: "Antigravity's agent restarted while you worked, which cut your turn short. Carry on with the task from where you left off: your earlier steps and edits are as you left them." }], cascadeConfig: cascadeConfig() }, 120_000)
+    } catch {
+      return false
+    }
+    out({ type: 'notice', kind: 'warning', text: "Antigravity's agent restarted mid-run (an update or a crash); Gemini carries on from where it was." })
+    return true
+  }
   const waiting = (async () => {
     while (!idle && !stopping) {
       try {
@@ -798,6 +818,8 @@ async function main() {
         if (!r.timedOut) idle = true
       } catch (err) {
         if (err.kind === 'antigravityNotRunning') {
+          // Its conversation is kept on disk, so a fresh agent can carry it on: twice at most.
+          if (revived < 2 && (await revive())) continue
           lastError = "Antigravity's agent stopped during the run"
           idle = true
         } else if (/agent state closed/i.test(String(err.message))) {
@@ -834,5 +856,8 @@ async function main() {
 
 // Run only as a script: the mod's tests import the helpers above.
 if (process.argv[1] && basename(process.argv[1]) === 'antigravity.mjs' && !process.env.CLAUDEX_IMPORT) {
-  main().catch(err => fail(err instanceof Error ? err.message : String(err)))
+  const crashed = err => fail(`The Gemini bridge failed: ${err instanceof Error ? err.message : String(err)}`)
+  process.on('unhandledRejection', crashed)
+  process.on('uncaughtException', crashed)
+  main().catch(crashed)
 }

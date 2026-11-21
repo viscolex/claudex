@@ -241,6 +241,8 @@ export type CodexLoop = {
 }
 
 export type CodexConsult = {
+  /** A task's files as its request named them (paths, files or folders): copied into its worktree whatever git thinks of them. */
+  named?: string[]
   /** The thread's id for its first round (K7Q2), then K7Q2-2 ... */
   id: string
   thread: string

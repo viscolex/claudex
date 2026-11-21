@@ -962,7 +962,7 @@ export async function runCodex($: Engine, key: string, argv: string[], cwd: stri
 }
 
 /** Why a run that produced nothing usable failed, in one line. */
-export function failureOf(o: CodexOutcome, fallback: string) {
+export function failureOf(o: CodexOutcome, fallback: string, name = 'Codex') {
   if (o.failure) return o.failure
   if (o.exit?.code === 0) return fallback
   const lastLine = o.stderr
@@ -970,7 +970,7 @@ export function failureOf(o: CodexOutcome, fallback: string) {
     .map(l => l.trim())
     .filter(l => l && !/rmcp::|WARN|INFO/.test(l))
     .pop()
-  return o.reported || lastLine || `Codex stopped (exit ${o.exit?.code ?? o.exit?.signal}).`
+  return o.reported || lastLine || `${name} stopped (exit ${o.exit?.code ?? o.exit?.signal}).`
 }
 
 /** When the fullest usage window resets, in words ("the 5 hours window resets in 2h 10m"), from the last reading. */
@@ -1149,12 +1149,28 @@ export function notesSeen() {
   for (const n of notes) n.seen = true
 }
 
-/** At the end of a turn: notes Claude never read go out as a prompt. */
+/** At the end of a turn: notes Claude never read go out as a prompt, and news that never reached it is sent again. */
 export function turnEnded($: Engine) {
   const unseen = notes.filter(n => !n.seen).map(n => ({ text: n.text, about: n.about }))
   notes.length = 0
   pendingPrompt.push(...unseen)
-  flushPrompt($)
+  void resendLost($).finally(() => flushPrompt($))
+}
+
+/**
+ * This chat's finished rounds whose news is marked on its way to Claude ("pending") but is in no queue: a
+ * reload lost the queue it waited in, or the chat turned it away until it gave up. Sent again, once each per
+ * session, so a failed Gemini or Codex run is never left unreported.
+ */
+const resent = new Set<string>()
+async function resendLost($: Engine) {
+  const queued = new Set([...pendingPrompt, ...notes].flatMap(m => (m.about ? [m.about] : [])))
+  const list = await all($)
+  for (const c of list) {
+    if (c.handoff !== 'pending' || !inThisChat(c) || WAITING.has(c.status) || c.draining || queued.has(c.id) || resent.has(c.id)) continue
+    resent.add(c.id)
+    pendingPrompt.push({ text: `[claudex result ${tagWord(c.id)}] ${resultText(c, list)}`, about: c.id })
+  }
 }
 
 export async function askClaude($: Engine, text: string) {
@@ -3640,8 +3656,13 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     // uncommitted changes, committed as the task's base.
     if (first.kind === 'task' && !first.task?.base) {
       await apply(c => ({ ...c, note: `Making ${nameOf(c)} a worktree of its own…` }))
-      const made = await helper($, 'task.mjs', ['-Repo', host.cwd, '-Id', id], 300_000)
+      // The files the task names come along whatever git thinks of them (new and large, or ignored).
+      const named = first.named ?? threadOf(await all($), first.thread)[0]?.named ?? []
+      const made = await helper($, 'task.mjs', ['-Repo', host.cwd, '-Id', id, ...(named.length ? ['-Files', JSON.stringify(named)] : [])], 300_000)
       if (!made.ok) throw new Error(String(made.error ?? 'Could not make a worktree for the task.'))
+      // Named files too large to copy: read where they are.
+      const skipped = (made.named as { skipped?: string[] } | undefined)?.skipped ?? []
+      if (skipped.length) prompt += `\n\nToo large to copy into your worktree, so read them where they are, in ${host.cwd}: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? `, and ${skipped.length - 20} more` : ''}.`
       await apply(c => ({
         ...c,
         note: undefined,
@@ -3871,7 +3892,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
   } else if (!failure && final) {
     await finishReview($, id, parseReply(final) as Reply, finishedAt)
   } else {
-    const why = failure ?? (outcome ? explainFailure(outcome, failureOf(outcome, `${nameOf(first)} finished without a reply in the expected form.`), { model: first.model, usage: await read($, usage), partner: partnerOf(first) }) : `${nameOf(first)} did not start.`)
+    const why = failure ?? (outcome ? explainFailure(outcome, failureOf(outcome, `${nameOf(first)} finished without a reply in the expected form.`, nameOf(first)), { model: first.model, usage: await read($, usage), partner: partnerOf(first) }) : `${nameOf(first)} did not start.`)
     await apply(c => ({ ...c, status: 'failed', error: cut(why, 500), ...(outcome?.kind ? { errorKind: outcome.kind } : {}), finishedAt }))
   }
 
@@ -4215,13 +4236,30 @@ async function setAside($: Engine, id: string, aside: string, fields: Partial<As
   if (changed && changed.state !== 'asking') {
     asideFates.set(aside, changed)
     asideWaiters.get(aside)?.(changed)
+    // A call waiting on it watches for this file (see asideSettled).
+    if (host.home) await $.fs.write(asideMark(aside), String(Date.now())).catch(() => undefined)
   }
+}
+
+/** The file that says a side question has settled, for a call that waits on it. */
+function asideMark(aside: string) {
+  return joinPath(host.home, '.claude', 'claudex', `aside-${aside}.done`)
 }
 
 /** What became of a side question, or nothing when there is no answer after `ms`. */
 async function asideSettled($: Engine, aside: string, ms: number) {
   const known = asideFates.get(aside)
   if (known) return known
+  // A hook may spend only 10 seconds of its own time, and waiting on a promise counts: the engine dropped the
+  // call ("no hook answered"). A process in flight does not count, so the wait is a helper's, which returns
+  // when the answer's file appears (setAside writes it) or the time is up.
+  if (host.home) {
+    try {
+      await nodeScript($, 'await-file.mjs', [asideMark(aside), String(ms)], ms + 15_000)
+    } catch {}
+    void $.process.run(host.windows ? ['cmd', '/c', 'del', '/q', asideMark(aside)] : ['rm', '-f', asideMark(aside)]).catch(() => undefined)
+    return asideFates.get(aside)
+  }
   let settle: (a: Aside | undefined) => void = () => undefined
   const settled = new Promise<Aside | undefined>(resolve => (settle = resolve))
   const timer = $.clock.after(ms, () => settle(undefined))
@@ -4953,6 +4991,7 @@ export async function startFirst($: Engine, s: Start) {
     evidence: s.evidence,
     images: s.images?.length ? s.images : undefined,
     targets: s.targets?.length ? s.targets : undefined,
+    named: s.kind === 'task' && s.files.length ? s.files : undefined,
     sealed: s.kind === 'joint' ? true : undefined,
     loop: s.loop,
     job: s.job,
@@ -14200,6 +14239,16 @@ export const register: Register = (on, options) => {
     await migrate($)
     await joinChats($, history)
     if (!thisChat() && !(await read($, consults)).length) await writeConsults($, () => history)
+    // News a reload or restart lost on its way to Claude goes again, once Claude is free.
+    void resendLost($).then(() => {
+      if (pendingPrompt.length) {
+        promptTimer?.cancel()
+        promptTimer = $.clock.after(3000, () => {
+          promptTimer = undefined
+          flushPrompt($)
+        })
+      }
+    })
 
     // Results from before this session are not news on its band.
     await update($, view, v => ({ ...v, seenAt: v.seenAt || Date.now() }))
