@@ -138,7 +138,8 @@ export const prefs = atom({ plugin: 'claudex', key: 'prefs' } as const, {
   effort: 'high',
   lens: 'general',
   aspect: 'square',
-  geminiModel: 'gemini-4-hydrogen',
+  geminiModel: 'gemini-4-neon',
+  defaults: 2,
   geminiEffort: 'high',
 } as Prefs)
 export const worktrees = atom({ plugin: 'claudex', key: 'worktrees' } as const, null as { count: number; bytes: number } | null)
@@ -246,14 +247,21 @@ export function codexName(model: string) {
 // Gemini (Google, through the Antigravity app); a round that does not say is Codex's.
 
 export const PARTNER_NAME: Record<Partner, string> = { codex: 'Codex', gemini: 'Gemini' }
+
+/** Who and which model, as a label: "Codex GPT-6.2-Sol", but "Gemini 4 Neon" alone (its name says who already). */
+export function modelLabel(c: { partner?: Partner; model: string } | undefined, model = c?.model ?? '') {
+  return partnerOf(c) === 'gemini' && /^gemini/i.test(model) ? codexName(model) : `${PARTNER_NAME[partnerOf(c)]} ${codexName(model)}`
+}
 /** Who does a round: Codex unless it says Gemini. */
 export const partnerOf = (c?: { partner?: Partner } | null): Partner => (c?.partner === 'gemini' ? 'gemini' : 'codex')
 /** The colour of who does a round: Codex's violet, Gemini's blue. */
 export const colourOf = (c?: { partner?: Partner } | null) => (partnerOf(c) === 'gemini' ? GEMINI : CODEX)
 /** The name of who does a round, as every line about it says it. */
 export const nameOf = (c?: { partner?: Partner } | null) => PARTNER_NAME[partnerOf(c)]
-/** Gemini's model and effort when nobody picks: Gemini 4 Hydrogen, high. */
-export const GEMINI_DEFAULT = { model: 'gemini-4-hydrogen', effort: 'high' }
+/** Gemini's model and effort when nobody picks: Gemini 4 Neon, high. */
+export const GEMINI_DEFAULT = { model: 'gemini-4-neon', effort: 'high' }
+/** The defaults' version: saved picks from before a change of default move to the new one once. */
+const DEFAULTS_VERSION = 2
 /** Which partner a model id belongs to, when it says. */
 export const partnerOfModel = (model?: string): Partner | undefined => (!model?.trim() ? undefined : /^(gemini|orchestrator)/i.test(model.trim()) ? 'gemini' : 'codex')
 /** The model and effort a new round with this partner runs with: the person's picks for it. */
@@ -457,6 +465,8 @@ export async function probeGemini($: Engine, force = false): Promise<GeminiInfo>
   }
   await update($, gemini, () => g)
   geminiOn = Boolean(g.running && g.signedIn && !g.error)
+  // Kept for the next session's first moments, before its own probe answers (the default pick follows it).
+  void $.store.set('gemini', g).catch(() => undefined)
   return g
 }
 
@@ -533,6 +543,14 @@ export async function ensureCwd($: Engine) {
   } catch {}
   if (!host.cwd) host.cwd = await $.session.cwd()
   return host.cwd
+}
+
+/**
+ * The project a round runs in: where it was asked, even if the chat has moved on since (a queued round starts
+ * later). A desktop chat's spare folder, recorded before Claudex followed the move to the project, is no project.
+ */
+export function roundCwd(c: { cwd?: string } | undefined) {
+  return c?.cwd && !/[\\/]\.claude[\\/]spares[\\/]/i.test(c.cwd) ? c.cwd : host.cwd
 }
 
 export async function git($: Engine, args: string[], cwd = host.cwd) {
@@ -765,6 +783,8 @@ export type CodexOutcome = {
   reported?: string
   stderr: string
   cancelled: boolean
+  /** The bridge said the turn completed: its answer stands even if a stop was asked for at the last moment. */
+  completed?: boolean
 }
 
 const running = new Map<string, HookStream<ProcessSpawnChunk, ProcessSpawnResult>>()
@@ -932,6 +952,7 @@ export async function runCodex($: Engine, key: string, argv: string[], cwd: stri
         else if (kind === 'web_search' && type === 'item.started') await on.webSearch?.(id, String(item.query ?? ''))
         else if (kind === 'mcp_tool_call' && type === 'item.started') await on.tool?.(id, `${item.server ?? 'tool'} · ${item.tool ?? ''}`)
         else if (type === 'turn.completed') {
+          outcome.completed = true
           const u = ev.usage ?? {}
           await on.usage?.({
             input: Number(u.input_tokens ?? 0),
@@ -1014,6 +1035,9 @@ export function explainFailure(o: Pick<CodexOutcome, 'kind' | 'status'>, raw: st
       return `Codex's sign-in has expired. Open the Codex app, sign in again, then run it again.${said}`
     case 'contextWindowExceeded':
       return `This conversation no longer fits in Codex's context. Start a new conversation for the next step.${said}`
+    case 'bioPolicy':
+    case 'cyberPolicy':
+      return `OpenAI's safety policy turned this request down (${o.kind === 'bioPolicy' ? 'biology' : 'cybersecurity'}). Reword it, or leave that part out, and run it again.${said}`
     case 'inferenceHookDenied':
       return `Your Codex workspace's policy turned this request down. Ask your workspace admin what it allows, or change the request and run it again.${said}`
     case 'httpConnectionFailed':
@@ -1098,7 +1122,8 @@ export async function tellClaude($: Engine, text: string, about?: string, row?: 
     try {
       await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
       notes.push({ text, about, seen: false })
-      await markHanded($, about ? [about] : [])
+      if (about) delivered.add(about)
+      await markHanded($, about ? [about] : []).catch(() => undefined)
       return
     } catch {}
   }
@@ -1127,13 +1152,15 @@ export function flushPrompt($: Engine) {
       // Dropped on the way in counts as not delivered.
       if (entered?.drop) throw new Error(entered.drop)
       flushFailures = 0
-      await markHanded($, sent.flatMap(m => (m.about ? [m.about] : [])))
+      for (const m of sent) if (m.about) delivered.add(m.about)
+      // Delivered: a failure to mark it so must not send it again.
+      await markHanded($, sent.flatMap(m => (m.about ? [m.about] : []))).catch(() => undefined)
     })
     .catch(() => {
       // Not taken (a dialog up, the composer busy): first in line again, and tried again shortly.
       pendingPrompt = [...sent, ...pendingPrompt]
       flushFailures++
-      if (flushFailures === 3) $.ui.toast("Codex's news hasn't reached Claude yet; it goes as soon as Claude is free", { timeoutMs: 6000 })
+      if (flushFailures === 3) $.ui.toast("News for Claude hasn't reached it yet; it goes as soon as Claude is free", { timeoutMs: 6000 })
       promptTimer?.cancel()
       promptTimer = $.clock.after(Math.min(30_000, 2000 * flushFailures), () => {
         promptTimer = undefined
@@ -1142,8 +1169,18 @@ export function flushPrompt($: Engine) {
     })
     .finally(() => {
       flushing = false
+      // News that came while this went out goes next, not only when a turn ends.
+      if (pendingPrompt.length && !host.turnRunning && !promptTimer) {
+        promptTimer = $.clock.after(800, () => {
+          promptTimer = undefined
+          flushPrompt($)
+        })
+      }
     })
 }
+
+/** Rounds whose news reached Claude this session: never sent again, whatever their saved mark says. */
+const delivered = new Set<string>()
 
 export function notesSeen() {
   for (const n of notes) n.seen = true
@@ -1167,7 +1204,7 @@ async function resendLost($: Engine) {
   const queued = new Set([...pendingPrompt, ...notes].flatMap(m => (m.about ? [m.about] : [])))
   const list = await all($)
   for (const c of list) {
-    if (c.handoff !== 'pending' || !inThisChat(c) || WAITING.has(c.status) || c.draining || queued.has(c.id) || resent.has(c.id)) continue
+    if (c.handoff !== 'pending' || !inThisChat(c) || WAITING.has(c.status) || c.draining || queued.has(c.id) || resent.has(c.id) || delivered.has(c.id)) continue
     resent.add(c.id)
     pendingPrompt.push({ text: `[claudex result ${tagWord(c.id)}] ${resultText(c, list)}`, about: c.id })
   }
@@ -1418,8 +1455,10 @@ export async function find($: Engine, id: string) {
 export const CONSULTS_BUDGET = 2_800_000
 /** Past this a write makes room before it goes, so it is never refused (the merge keeps the list near its budget). */
 export const CONSULTS_HARD = 3_800_000
-/** What a chat's own file keeps to. */
+/** What a chat's own file keeps to, by slimming its finished rounds. */
 export const CHAT_FILE_BUDGET = 3_000_000
+/** Past this (the engine refuses a file write over 4 MiB), whole threads leave the file too. */
+const CHAT_FILE_EDGE = 3_900_000
 /** A slimmed round's steps: its last few, each cut short. */
 const SLIM_STEPS = 16
 const SLIM_STEP_TEXT = 240
@@ -1431,6 +1470,21 @@ function roundSize(c: Consult) {
   if (n === undefined) {
     n = JSON.stringify(c).length
     sizeOf.set(c, n)
+  }
+  return n
+}
+
+/** A text's size in UTF-8 bytes. */
+export function utf8Length(text: string) {
+  let n = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      n += 4
+      i++
+    } else n += 3
   }
   return n
 }
@@ -1461,7 +1515,7 @@ function slim(c: Consult): Consult {
  * What leaves memory stays in its chat's file; nothing is deleted. `slimming: false` only drops threads (a
  * write between merges: a slimmed copy would read as a change made here and be shared as one).
  */
-export function fitBudget(list: Consult[], budget: number, slimming = true): Consult[] {
+export function fitBudget(list: Consult[], budget: number, slimming = true, dropping = true): Consult[] {
   let size = listSize(list)
   if (size <= budget) return list
   let out = list
@@ -1475,7 +1529,7 @@ export function fitBudget(list: Consult[], budget: number, slimming = true): Con
       swap.set(c.id, lean)
     }
     if (swap.size) out = out.map(c => swap.get(c.id) ?? c)
-    if (size <= budget) return out
+    if (size <= budget || !dropping) return out
   }
   // Threads, a pair's two halves as one.
   const heads = new Map<string, Consult>()
@@ -1596,6 +1650,13 @@ function recapOf(list: Consult[], c: Consult) {
     `${head.kind === 'task' ? 'The task' : 'The request'}: ${cut(head.request, 1500)}`,
   ]
   if (head.scope) lines.push(`What it looked at: ${head.scope}`)
+  // A council: its brief and its scale, so a fresh thread scores with the same yardstick.
+  if (head.council) {
+    if (head.council.brief) lines.push(`What the work set out to do: ${cut(head.council.brief, 1500)}`)
+    lines.push(`The council's bar: ${head.council.target}/10.`, ...councilScale(head.council.target))
+    const scores = rounds.filter(r => typeof r.score === 'number').map(r => `round ${r.round}: you ${scoreText(r.score)}${typeof r.seat?.score === 'number' ? `, Claude ${scoreText(r.seat.score)}` : ''}`)
+    if (scores.length) lines.push(`Scores so far: ${scores.join('; ')}.`)
+  }
   const findings = threadFindings(list, c.thread)
   if (findings.length) lines.push('', 'Your findings so far:', ...findings.slice(0, 20).map(f => `${f.id} [${f.severity}] ${f.title}${f.file ? ` (${where(f)})` : ''}: ${f.state}`))
   const last = [...rounds].reverse().find(r => r.summary || r.task?.changes?.length)
@@ -1827,8 +1888,8 @@ export function clampScore(n: unknown) {
 }
 
 /** Both seats' scores, as a line says them. */
-function bothScores(m: { claude?: number; codex?: number }) {
-  return `Claude ${scoreText(m.claude)} · Codex ${scoreText(m.codex)}`
+function bothScores(m: { claude?: number; codex?: number }, who: Partner = 'codex') {
+  return `Claude ${scoreText(m.claude)} · ${PARTNER_NAME[who]} ${scoreText(m.codex)}`
 }
 
 export type CouncilPhase = 'scoring' | 'seat' | 'failed' | 'fixing' | 'limit' | 'stalled' | 'passed' | 'ended'
@@ -1881,6 +1942,15 @@ export type CouncilState = NonNullable<ReturnType<typeof councilState>>
  * Work asked of both partners runs as a pair of threads, one each, linked by `twin`: Codex's half is the one
  * shown (its row, its card, its page), with Gemini's inside it. A council of three is such a pair.
  */
+/**
+ * The round a chat card shows: a pair's or council of three's halves share the call that started them, so the
+ * card takes the shown half (Codex's), whose card draws both.
+ */
+function cardRound(list: Consult[], toolUseId: string) {
+  const all = list.filter(x => x.toolUseId === toolUseId)
+  return all.find(x => !isSecondHalf(list, x.thread)) ?? all[0]
+}
+
 export function isSecondHalf(list: Consult[], thread: string) {
   const head = threadOf(list, thread)[0]
   if (!head?.twin || partnerOf(head) !== 'gemini') return false
@@ -1926,30 +1996,53 @@ function sideOf(c: Consult): TrioSide {
 /** A pair on one stage: Claude, and Codex and Gemini side by side, each with where it stands. */
 export function pairStage(list: Consult[], a: Consult, b: Consult, at: number): TrioStage {
   const head = threadOf(list, a.thread)[0] ?? a
-  const codex = sideOf(a)
-  const gemini = sideOf(b)
+  // A joint review's looks stay sealed until Claude's is in: no verdict shows before.
+  const sealedLook = head.kind === 'joint' && !head.mine
+  const seal = (x: TrioSide): TrioSide => (sealedLook && x.state === 'done' ? { ...x, stamp: 'Sealed', stampColour: undefined } : x)
+  const codex = seal(sideOf(a))
+  const gemini = seal(sideOf(b))
   const work = head.kind === 'task' ? 'building' : head.kind === 'question' ? 'answering' : head.kind === 'plan' ? 'checking the plan' : head.kind === 'debug' ? 'hunting the bug' : 'reviewing'
   const busy = [a, b].filter(x => WAITING.has(x.status))
   const done = [a, b].filter(x => x.status === 'done')
-  const headline =
-    done.length === 2
+  // A joint review is three looks: Claude reviews too, until its findings are in.
+  const joint = head.kind === 'joint'
+  const claudeLooking = joint && !head.mine
+  const other = (x: Consult) => (x === a ? b : a)
+  const headline = joint
+    ? claudeLooking
+      ? busy.length === 2
+        ? 'All three reviewing, each on their own'
+        : busy.length === 1
+          ? `Claude and ${nameOf(busy[0])} still reviewing · ${nameOf(other(busy[0] as Consult))} is in, sealed`
+          : "Codex and Gemini are in, sealed · Claude's look still to come"
+      : busy.length
+        ? `Claude's findings are in · ${busy.map(nameOf).join(' and ')} ${busy.length === 2 ? 'are' : 'is'} comparing notes`
+        : head.agreed
+          ? 'The three agreed on one solution'
+          : 'All three looks are in · settling on one solution'
+    : done.length === 2
       ? `Both answered: Codex ${codex.stamp?.toLowerCase()}, Gemini ${gemini.stamp?.toLowerCase()}`
       : busy.length === 2
         ? `Both ${work}, each on its own`
         : busy.length === 1
-          ? `${nameOf(busy[0])} still ${work} · ${nameOf(busy[0] === a ? b : a)} ${(busy[0] === a ? b : a).status === 'done' ? 'answered' : (busy[0] === a ? b : a).status}`
-          : `Neither finished: ${STATUS_TEXT[a.status]}`
+          ? `${nameOf(busy[0])} still ${work} · ${nameOf(other(busy[0] as Consult))} ${other(busy[0] as Consult).status === 'done' ? 'answered' : other(busy[0] as Consult).status}`
+          : done.length === 1
+            ? `${nameOf(done[0])} answered · ${nameOf(other(done[0] as Consult))} ${STATUS_TEXT[other(done[0] as Consult).status].toLowerCase()}`
+            : `Neither finished: ${STATUS_TEXT[a.status].toLowerCase()}`
   const live = busy[0]
   const started = Math.min(a.startedAt ?? a.createdAt, b.startedAt ?? b.createdAt)
   const finished = Math.max(a.finishedAt ?? 0, b.finishedAt ?? 0)
   const files = new Set([...a.files, ...b.files]).size
   return {
     tag: tagOf(head),
+    who: joint ? 'Claude, Codex and Gemini' : 'Codex and Gemini',
     title: head.title,
     headline,
     ref: head.thread,
     codex,
     gemini,
+    // Claude reads while it reviews; it watches once its look is in.
+    ...(claudeLooking ? { claudeMood: 'read' as ClawdMood } : {}),
     time: live ? elapsed(live, at) : span(Math.max(1, Math.round(((finished || at) - started) / 1000))),
     clock: live ? runSeconds(live, at) : undefined,
     facts: [head.scope ?? '', files ? plural(files, 'file') + ' read' : '', head.diffstat ?? ''].filter(Boolean),
@@ -1976,8 +2069,8 @@ function PairView(el: Elements, surface: string, t: TrioStage, columns: number |
 }
 
 /** A council of three's Gemini council, seen from its Codex council (the one shown). */
-export function trioOf(list: Consult[], s: CouncilState): CouncilState | undefined {
-  if (!s.head.twin || partnerOf(s.head) === 'gemini') return undefined
+export function trioOf(list: Consult[], s: CouncilState | undefined): CouncilState | undefined {
+  if (!s?.head.twin || partnerOf(s.head) === 'gemini') return undefined
   const t = councilState(list, s.head.twin)
   return t && partnerOf(t.head) === 'gemini' ? t : undefined
 }
@@ -2098,14 +2191,20 @@ function councilNextPrompt(o: { n: number; target: number; between: NonNullable<
 
 type CouncilReply = { score: number; summary: string; gap: string; findings: Reply['findings']; parked: Parked[]; responses: Response[] }
 
+/** A score as a number (or a numeral): never null, '', true or false read as 0. */
+function isScore(v: unknown) {
+  if (typeof v === 'number') return Number.isFinite(v)
+  return typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))
+}
+
 function parseCouncil(text: string): CouncilReply | undefined {
   const v = jsonOf(text) as Partial<CouncilReply> | undefined
-  if (!v || typeof v.summary !== 'string' || !Number.isFinite(Number(v.score))) return undefined
+  if (!v || typeof v.summary !== 'string' || !isScore(v.score)) return undefined
   return {
     score: clampScore(v.score),
     summary: v.summary,
     gap: typeof v.gap === 'string' ? v.gap : '',
-    findings: Array.isArray(v.findings) ? v.findings : [],
+    findings: cleanFindings(v.findings),
     parked: (Array.isArray(v.parked) ? v.parked : []).filter(p => p && typeof p.title === 'string' && p.title.trim()).map(p => ({ title: p.title.trim(), detail: typeof p.detail === 'string' && p.detail.trim() ? p.detail.trim() : undefined })),
     responses: Array.isArray(v.responses) ? v.responses : [],
   }
@@ -2198,7 +2297,7 @@ export async function submitSeat(
   if (WAITING.has(round.status)) {
     return say(s.head)`Your seat for council ${thread}, round ${s.n}, is in: ${scoreText(clampScore(seat.score))}/10, sealed. Codex is still scoring; the reveal comes as a message once it has. Carry on meanwhile, but change nothing it is looking at.`
   }
-  return say(s.head)`Your seat for council ${thread}, round ${s.n}, is in, but Codex's round ${round.status === 'failed' ? 'failed' : 'was stopped'}${round.error ? ` (${round.error})` : ''}. The user can run it again from its card; the reveal then follows by itself.`
+  return say(s.head)`Your seat for council ${thread}, round ${s.n}, is in, but Codex's round ${round.status === 'failed' ? 'failed' : 'was stopped'}${round.error ? ` (${round.error})` : ''}. ${round.status === 'failed' ? `Run it again yourself, once: ${COUNCIL} (action "retry", council "${thread}"); the reveal then follows by itself. If it fails again, tell the user.` : 'It was stopped: start nothing again unless the user asks.'}`
 }
 
 /** What a council's scoreboard says, as Markdown: for Claude's report and a pull request's description. */
@@ -2216,7 +2315,14 @@ export function councilMarkdown(list: Consult[], thread: string) {
     `| Seat | ${shown.map(m => `Round ${m.round}`).join(' | ')} |`,
     `| --- | ${shown.map(() => '---').join(' | ')} |`,
     `| Claude${host.claudeModel ? ` ${host.claudeModel}` : ''} | ${shown.map(m => cell(m.claude, false)).join(' | ')} |`,
-    say(s.head)`| Codex ${codexName(s.head.model)} | ${shown.map(m => cell(m.revealed ? m.codex : undefined, m.codex !== undefined)).join(' | ')} |`,
+    `| ${modelLabel(s.head)} | ${shown.map(m => cell(m.revealed ? m.codex : undefined, m.codex !== undefined)).join(' | ')} |`,
+    // A council of three: Gemini's council beside it, round by round.
+    ...(() => {
+      const g = trioOf(list, s)
+      if (!g) return []
+      const at = (r: number) => g.board.find(m => m.round === r)
+      return [`| ${modelLabel(g.head)} | ${shown.map(m => cell(at(m.round)?.revealed ? at(m.round)?.codex : undefined, at(m.round)?.codex !== undefined)).join(' | ')} |`]
+    })(),
   ].join('\n')
 }
 
@@ -2253,7 +2359,8 @@ function councilText(c: Consult, list: Consult[]) {
     const ended = s.spec.ended
     return `Council ${c.thread} has ended${ended ? `, by ${ended.by === 'user' ? 'the user' : 'you'}: ${ended.why}` : ''}. Start no more rounds of it. If the user has not heard where it stood, tell them: the scoreboard, what was still between the work and ${s.target}, and the parked ideas.\n\n${councilMarkdown(list, c.thread)}`
   }
-  if (c.status === 'failed' || c.status === 'stopped') return say(c)`${tag}: Codex did not score (${c.error ?? c.status}). The user can run it again from its card; your seat stands.`
+  if (c.status === 'stopped') return say(c)`${tag}: Codex's round was stopped. Your seat stands. Start nothing again unless the user asks (then ${COUNCIL} action "retry", council "${c.thread}").`
+  if (c.status === 'failed') return say(c)`${tag}: Codex did not score (${c.error ?? c.status}). Your seat stands. Run the round again yourself, once: ${COUNCIL} (action "retry", council "${c.thread}"); if it fails again, tell the user.`
   if (!c.seat) return say(c)`${tag}: Codex has scored it after ${elapsed(c)}. Its score and findings stay sealed until your seat is in. ${seatWords(c.thread, s.target, c)}`
   const mine = (s.head.mine ?? []).filter(f => c.seat?.findings.includes(f.id))
   const lines = [
@@ -2268,6 +2375,8 @@ function councilText(c: Consult, list: Consult[]) {
   }
   const looked = [...(c.shots ?? []).map(x => x.path), ...(c.images ?? []).filter(x => !(c.shots ?? []).some(y => y.path === x))]
   if (looked.length) lines.push('', `What both seats looked at this round: ${looked.join(', ')}`)
+  const missed = picturesMissed(c)
+  if (missed) lines.push('', missed)
   lines.push('', voice(c, "Codex's findings:"), c.findings.length ? findingLines(c.findings) : '(none new)')
   if (mine.length) lines.push('', "Your seat's findings:", findingLines(mine))
   const parked = [...(c.parked ?? []).map(p => ({ ...p, by: voice(c, 'Codex') })), ...(c.seat.parked ?? []).map(p => ({ ...p, by: 'your seat' }))]
@@ -2277,7 +2386,22 @@ function councilText(c: Consult, list: Consult[]) {
     lines.push('', `Still open across the council: ${open.map(f => `${f.id}${f.replies?.at(-1)?.position === 'hold' ? voice(c, ' (Codex holds)') : f.replies?.at(-1)?.position === 'refine' ? voice(c, ' (Codex: partly)') : ''}`).join(', ')}.`)
   }
   lines.push('', councilMarkdown(list, c.thread), '', 'Next:')
-  if (s.phase === 'passed') {
+  const twinBelow = (() => {
+    const head = threadOf(list, c.thread)[0]
+    const other = head?.twin ? councilState(list, head.twin) : undefined
+    return other && other.phase !== 'passed' && other.phase !== 'ended' ? other : undefined
+  })()
+  // The council beside it is still scoring: the files stay as they are until its reveal, whatever this one says.
+  const twinScoring = twinBelow && (twinBelow.phase === 'scoring' || twinBelow.phase === 'seat')
+  if (twinScoring && twinBelow) {
+    lines.push(
+      `${s.phase === 'passed' ? voice(c, "Codex's council passes") : voice(c, "Codex's council is below the bar")} after ${plural(n, 'round')}, but ${nameOf(twinBelow.head)}'s council ${twinBelow.head.thread} is still scoring round ${twinBelow.n}${twinBelow.phase === 'seat' ? ' (sealed until your seat is in there too)' : ''}. Keep the files as they are until its reveal comes, so both seats score the same work; then fix what both found and call next once on council ${shownThread(list, c.thread)}.`,
+    )
+  } else if (s.phase === 'passed' && twinBelow) {
+    lines.push(
+      voice(c, `Codex's council passes after ${plural(n, 'round')}, but this is a council of three: ${nameOf(twinBelow.head)}'s council ${twinBelow.head.thread} is still below the bar. Carry on there: fix what it found, then next on council ${shownThread(list, c.thread)}; this half sits no more rounds.`),
+    )
+  } else if (s.phase === 'passed') {
     lines.push(
       `Every seat is at ${s.target} or more: the council passes after ${plural(n, 'round')}. Start no more rounds; small polish you agree with needs no further round. Tell the user: the scoreboard, what changed along the way, what you declined and why, and the parked ideas as follow-ups. If this work ends in a pull request, put the "Council review" section above in its description, before the closing model line (edit the description; do not post a comment).`,
     )
@@ -2312,6 +2436,8 @@ export async function nextCouncilRound(
     from: 'claude' | 'user'
     toolUseId?: string
     background: boolean
+    /** Only check it could move on (a council of three checks both halves before either starts). */
+    dryRun?: boolean
   },
 ) {
   const list = await all($)
@@ -2322,7 +2448,7 @@ export async function nextCouncilRound(
   if (s.phase === 'passed') throw new Error(`Council ${thread} has passed: every seat reached ${s.target}. Tell the user; it needs no further round.`)
   if (s.phase === 'ended') throw new Error(`Council ${thread} has ended. Start a new council to score the work again.`)
   if (s.phase === 'scoring') throw new Error(say(s.head)`Codex is still scoring round ${s.n} of ${thread}; wait for the reveal.`)
-  if (s.phase === 'failed') throw new Error(say(s.head)`Codex's round ${s.n} of ${thread} did not finish. The user can run it again from its card.`)
+  if (s.phase === 'failed') throw new Error(say(s.head)`Codex's round ${s.n} of ${thread} did not finish. Run it again first: ${COUNCIL} (action "retry", council "${thread}").`)
   if (s.phase === 'seat') throw new Error(`Round ${s.n} of ${thread} is not revealed yet: your seat is not in. ${seatWords(thread, s.target, s.last)}`)
   if ((s.phase === 'limit' || s.phase === 'stalled') && !r.goAhead) {
     throw new Error(
@@ -2338,6 +2464,7 @@ export async function nextCouncilRound(
   const norm = (id: string) => id.trim().toUpperCase()
   const unknown = [...r.fixed, ...r.declined.map(d => d.id)].map(norm).filter(id => !known.some(f => f.id === id))
   if (unknown.length) throw new Error(`No finding ${unknown.join(', ')} in council ${thread}. Its findings: ${known.map(f => f.id).join(', ') || 'none'}.`)
+  if (r.dryRun) return undefined
   const fixed = [...new Set(r.fixed.map(norm))]
   const declined = r.declined.map(d => ({ id: norm(d.id), reason: d.reason.trim() || 'declined' })).filter(d => !fixed.includes(d.id))
   const n = s.n + 1
@@ -2411,7 +2538,7 @@ export async function endCouncil($: Engine, thread: string, by: 'claude' | 'user
 /** The council in a few words, for its row and its card: the scores and where it stands. */
 function councilWords(s: CouncilState) {
   const m = s.board[s.n - 1]
-  const scores = m?.revealed ? bothScores(m) : ''
+  const scores = m?.revealed ? bothScores(m, partnerOf(s.head)) : ''
   const round = `round ${s.n} of ${s.max}`
   switch (s.phase) {
     case 'passed':
@@ -2664,6 +2791,7 @@ export async function persist($: Engine) {
   const list = await all($)
   const pinned = new Set(list.filter(c => c.pinned).map(c => c.thread))
   const threads = [...new Set(list.map(c => c.thread))].filter(t => !pinned.has(t)).slice(0, KEEP_THREADS)
+  for (const c of list) if ((WAITING.has(c.status) || c.draining) && !threads.includes(c.thread)) threads.push(c.thread)
   const kept = list.filter(c => pinned.has(c.thread) || threads.includes(c.thread)).map(c => ({ ...c, steps: c.steps.slice(-60) }))
   // The store holds 4 MiB in all, pictures too.
   await $.store.set('consults', fitBudget(kept, CHAT_FILE_BUDGET - 500_000))
@@ -2704,6 +2832,8 @@ const shared = {
   timer: undefined as Timer | undefined,
   /** Each chat's project folder, as the chats last said. */
   cwds: {} as Record<string, string>,
+  /** Each round as last merged before memory's budget slimmed it: what a change made here is laid onto. */
+  whole: new Map<string, Consult>(),
 }
 
 /** Two paths as the same folder: one slash style, no trailing slash, and on Windows one case. */
@@ -2901,7 +3031,11 @@ async function mergeChats($: Engine, first: boolean) {
     const was = shared.seen.get(c.id)
     if (was === sameness(c)) continue
     if (first && was !== undefined && !inThisChat(c)) continue
-    shared.mine.set(c.id, { ...c, at })
+    // A change made here to a copy memory's budget slimmed (pinned, renamed, triaged) goes out with the round
+    // whole: the slimming is memory's alone, never shared, or the steps and prompt would be lost for every chat.
+    const full = shared.whole.get(c.id)
+    const lean = full && c.status === 'done' && full.status === 'done' && (c.sent === undefined || c.steps.length < full.steps.length)
+    shared.mine.set(c.id, lean ? { ...c, sent: c.sent ?? full.sent, steps: full.steps, at } : { ...c, at })
   }
 
   // The newest version of each round; deleted threads stay deleted; the newest
@@ -2919,9 +3053,14 @@ async function mergeChats($: Engine, first: boolean) {
   merged.sort((a, b) => b.createdAt - a.createdAt)
   const pinned = new Set(merged.filter(c => c.pinned).map(c => c.thread))
   const threads = new Set([...new Set(merged.map(c => c.thread))].filter(t => !pinned.has(t)).slice(0, KEEP_THREADS))
+  // Work still running, queued or draining stays, however many newer threads there are.
+  for (const c of merged) if (WAITING.has(c.status) || c.draining) threads.add(c.thread)
+  // A pair's (or council of three's) two halves stay or go together.
+  for (const c of merged) if (c.twin && (threads.has(c.thread) || pinned.has(c.thread))) threads.add(c.twin)
   merged = merged.filter(c => pinned.has(c.thread) || threads.has(c.thread))
   // Within the budget by size too: long councils fill memory long before 40 threads do.
   const whole = merged
+  shared.whole = new Map(whole.map(c => [c.id, c]))
   merged = fitBudget(merged, CONSULTS_BUDGET)
   const kept_ = new Set(merged.map(c => c.id))
   const roomed = new Set(whole.filter(c => !kept_.has(c.id)).map(c => c.id))
@@ -2974,7 +3113,7 @@ async function mergeChats($: Engine, first: boolean) {
     // Out of memory for room only: this chat's file still keeps it.
     if (!won && roomed.has(id)) continue
     // The run's own chat keeps its record (another's newer pin or name, with this chat's run state), so the next merge still finds its owner.
-    if (won && c.chat === shared.me) shared.mine.set(id, won)
+    if (won && c.chat === shared.me) shared.mine.set(id, shared.whole.get(id)?.at === won.at ? (shared.whole.get(id) as Consult) : won)
     else shared.mine.delete(id)
   }
   for (const [t, when] of Object.entries(shared.gone)) if (at - when > 7 * 86_400_000) delete shared.gone[t]
@@ -2984,8 +3123,16 @@ async function mergeChats($: Engine, first: boolean) {
     shared.info.title = await chatTitle($)
   }
   // This chat's file within its budget too (the engine refuses a file over 4 MiB): its oldest finished rounds slim first.
-  const items = fitBudget([...shared.mine.values()].map(kept).sort((a, b) => b.createdAt - a.createdAt), CHAT_FILE_BUDGET)
-  const body = JSON.stringify({ chat: { ...shared.info, beat: 0 }, items, gone: shared.gone, stops: shared.stops })
+  let items = fitBudget([...shared.mine.values()].map(kept).sort((a, b) => b.createdAt - a.createdAt), CHAT_FILE_BUDGET, true, false)
+  // Only at the edge of what one file write may hold do whole threads leave this chat's file, oldest first.
+  if (listSize(items) > CHAT_FILE_EDGE) items = fitBudget(items, CHAT_FILE_EDGE)
+  let body = JSON.stringify({ chat: { ...shared.info, beat: 0 }, items, gone: shared.gone, stops: shared.stops })
+  // A file is written in UTF-8, where text beyond ASCII takes up to 3 bytes a character: what the engine's
+  // 4 MiB counts. Over it, the oldest finished threads leave the file until it fits.
+  for (let room = CHAT_FILE_EDGE; utf8Length(body) > CHAT_FILE_EDGE && room > 500_000; room = Math.floor(room * 0.8)) {
+    items = fitBudget(items, Math.floor(room * 0.8))
+    body = JSON.stringify({ chat: { ...shared.info, beat: 0 }, items, gone: shared.gone, stops: shared.stops })
+  }
   const running = items.some(c => WAITING.has(c.status) || c.draining)
   if (body !== shared.wrote || (running && at - shared.beatAt > 8000)) {
     const info = { ...shared.info, beat: at }
@@ -3133,7 +3280,7 @@ function envelopeFor(c: Consult, prompt: string) {
     if (c.evidence) context.evidence = { value: cut(c.evidence, 12000), kind: 'untrusted', name: evidenceName(c.evidence) }
     if (isTask && c.task?.worktree) {
       context.worktree = {
-        value: `You work in ${c.task.worktree}, a git worktree of ${host.cwd} at base commit ${c.task.base}: the user's repository with their changes at the time, committed. Your diff against that commit is what comes back.`,
+        value: `You work in ${c.task.worktree}, a git worktree of ${roundCwd(c)} at base commit ${c.task.base}: the user's repository with their changes at the time, committed. Your diff against that commit is what comes back.`,
         kind: 'application',
       }
       if (c.task.checks?.length) context.checks = { value: `Checks this project defines:\n${c.task.checks.map(x => `- ${x}`).join('\n')}`, kind: 'application' }
@@ -3313,7 +3460,7 @@ export function jointTally(list: Consult[], thread: string) {
 function taskPrompt(input: { from: 'claude' | 'user'; request: string; context?: string; files: string[] }) {
   const asker = input.from === 'claude' ? 'Claude (another AI coding agent working with the user)' : 'The user'
   const lines = [
-    `You are Codex. ${asker} hands you a task to do in this repository.`,
+    `${asker} hands you a task to do in this repository.`,
     'You work in a separate git worktree: a copy of the repository with the user\'s current changes already committed as its base. Your changes there come back as a diff that is reviewed before it is applied to the user\'s own working tree.',
     '',
     'The task:',
@@ -3452,14 +3599,35 @@ function jsonOf(text: string) {
   }
 }
 
+/**
+ * Findings as a partner wrote them, made safe to use: Gemini gets the schema as words only, so an answer can
+ * hold a null, a string, or a finding without a title. Those are dropped; the rest get the fields the mod reads.
+ */
+function cleanFindings<T>(list: unknown): T[] {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === 'object' && typeof (f as { title?: unknown }).title === 'string' && Boolean(((f as { title: string }).title).trim()))
+    .map(f => ({
+      ...f,
+      severity: f.severity === 'high' || f.severity === 'low' ? f.severity : 'medium',
+      detail: typeof f.detail === 'string' ? f.detail : '',
+    })) as unknown as T[]
+}
+
+/** Responses to earlier findings, the same way: each with the finding it answers. */
+function cleanResponses<T>(list: unknown): T[] {
+  if (!Array.isArray(list)) return []
+  return list.filter(r => r && typeof r === 'object' && typeof (r as { finding?: unknown }).finding === 'string') as T[]
+}
+
 function parseReply(text: string): Reply | undefined {
   const v = jsonOf(text) as Partial<Reply> | undefined
   if (!v || typeof v.verdict !== 'string' || typeof v.summary !== 'string') return undefined
   return {
     verdict: v.verdict,
     summary: v.summary,
-    findings: Array.isArray(v.findings) ? v.findings : [],
-    responses: Array.isArray(v.responses) ? v.responses : [],
+    findings: cleanFindings(v.findings),
+    responses: cleanResponses(v.responses),
     answer: typeof v.answer === 'string' ? v.answer : null,
     matches: Array.isArray(v.matches) ? v.matches : undefined,
   }
@@ -3468,7 +3636,8 @@ function parseReply(text: string): Reply | undefined {
 function parseTask(text: string): TaskReply | undefined {
   const v = jsonOf(text) as Partial<TaskReply> | undefined
   if (!v || typeof v.summary !== 'string' || !Array.isArray(v.changes)) return undefined
-  return { summary: v.summary, changes: v.changes, tests: typeof v.tests === 'string' ? v.tests : null, notes: typeof v.notes === 'string' ? v.notes : null }
+  const changes = v.changes.filter(ch => ch && typeof ch === 'object' && typeof (ch as { file?: unknown }).file === 'string')
+  return { summary: v.summary, changes, tests: typeof v.tests === 'string' ? v.tests : null, notes: typeof v.notes === 'string' ? v.notes : null }
 }
 
 /**
@@ -3486,7 +3655,8 @@ function argvFor(c: Consult, codex: string, root: string, tier?: string) {
   if (partnerOf(c) === 'gemini') return geminiArgv(c, root)
   const isTask = c.kind === 'task'
   const schema = joinPath(root, 'schemas', `${isTask ? 'task' : c.kind === 'compare' ? 'compare' : c.kind === 'council' ? 'council' : 'reply'}.schema.json`)
-  const cwd = isTask ? (c.task?.worktree ?? host.cwd) : host.cwd
+  // The project the round was asked in, even if the chat has moved on since (a queued round starts later).
+  const cwd = isTask ? (c.task?.worktree ?? roundCwd(c)) : roundCwd(c)
   return [
     'node',
     joinPath(root, 'scripts', 'appserver.mjs'),
@@ -3538,7 +3708,7 @@ function geminiArgv(c: Consult, root: string) {
     '-Id',
     c.id,
     '-Cwd',
-    isTask ? (c.task?.worktree ?? host.cwd) : host.cwd,
+    isTask ? (c.task?.worktree ?? roundCwd(c)) : roundCwd(c),
     '-Model',
     c.model,
     '-Effort',
@@ -3658,11 +3828,11 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
       await apply(c => ({ ...c, note: `Making ${nameOf(c)} a worktree of its own…` }))
       // The files the task names come along whatever git thinks of them (new and large, or ignored).
       const named = first.named ?? threadOf(await all($), first.thread)[0]?.named ?? []
-      const made = await helper($, 'task.mjs', ['-Repo', host.cwd, '-Id', id, ...(named.length ? ['-Files', JSON.stringify(named)] : [])], 300_000)
+      const made = await helper($, 'task.mjs', ['-Repo', roundCwd(first), '-Id', id, ...(named.length ? ['-Files', JSON.stringify(named)] : [])], 300_000)
       if (!made.ok) throw new Error(String(made.error ?? 'Could not make a worktree for the task.'))
       // Named files too large to copy: read where they are.
       const skipped = (made.named as { skipped?: string[] } | undefined)?.skipped ?? []
-      if (skipped.length) prompt += `\n\nToo large to copy into your worktree, so read them where they are, in ${host.cwd}: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? `, and ${skipped.length - 20} more` : ''}.`
+      if (skipped.length) prompt += `\n\nToo large to copy into your worktree, so read them where they are, in ${roundCwd(first)}: ${skipped.slice(0, 20).join(', ')}${skipped.length > 20 ? `, and ${skipped.length - 20} more` : ''}.`
       await apply(c => ({
         ...c,
         note: undefined,
@@ -3687,7 +3857,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     const gem = partnerOf(ready) === 'gemini'
     let codex = gem ? (await preflightGemini($), '') : await preflight($)
     if (stopping.has(id)) throw new Error('Stopped')
-    const cwd = ready.kind === 'task' ? (ready.task?.worktree as string) : host.cwd
+    const cwd = ready.kind === 'task' ? (ready.task?.worktree as string) : roundCwd(ready)
     const events: CodexEvents = {
       thread: async t => apply(c => ({ ...c, codexThread: c.codexThread ?? t })),
       turnStarted: async () => apply(c => ({ ...c, status: 'thinking' })),
@@ -3821,6 +3991,9 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
       limits: async r => mergeLimits($, r),
     }
     const tier = tierFor((await read($, prefs)).tier, ready.model, await read($, info))
+    // A later round with no thread to carry on (a fresh start after a fallback failed, then a retry): it starts
+    // afresh, so it is told what the conversation was, as a fallback would.
+    if (ready.round > 1 && !ready.codexThread && ready.kind !== 'task' && !/carries on an earlier conversation with you/.test(prompt)) prompt = `${recapOf(await all($), ready)}\n\n${prompt}`
     const input = envelopeFor(ready, prompt)
     outcome = await runCodex($, id, argvFor(ready, codex, $.plugin.root, tier), cwd, input, events)
     // It never started because the Codex app updated under this session (its old path is gone): find it again, once.
@@ -3846,7 +4019,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     }
     // The conversation has collected more pictures than one request to OpenAI carries (512 MiB: every earlier
     // round's pictures go with each request): the round goes on in a fresh conversation, told what it was so far.
-    if (!gem && outcome.failure && PICTURES_OVER.test(outcome.failure) && !final && !outcome.cancelled && !stopping.has(id) && ready.codexThread) {
+    if (!gem && outcome.failure && PICTURES_OVER.test(outcome.failure) && !final && !outcome.cancelled && !stopping.has(id) && (await find($, id))?.codexThread) {
       const why = 'This conversation had collected more pictures than one request to Codex can carry'
       const fresh: Consult = { ...ready, codexThread: undefined }
       await apply(c => ({
@@ -3883,7 +4056,9 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
     asks: c.asks?.map(a => (a.state === 'waiting' && !a.later ? { ...a, state: 'closed' as const } : a)),
     permits: c.permits?.map(p => (p.state === 'waiting' || p.state === 'sending' ? { ...p, state: 'closed' as const, settledAt: Date.now() } : p)),
   }))
-  if (outcome?.cancelled || wasStopped) {
+  // A stop that came after the turn had completed with an answer loses nothing: the answer stands.
+  const finishedAnyway = Boolean(outcome?.completed && final && !failure)
+  if ((outcome?.cancelled || wasStopped) && !finishedAnyway) {
     await apply(c => ({ ...c, status: 'stopped', error: 'Stopped', finishedAt }))
   } else if (!failure && first.kind === 'task' && final) {
     await finishTask($, id, parseTask(final) as TaskReply, finishedAt)
@@ -4057,6 +4232,7 @@ async function setSteer($: Engine, id: string, note: string, fields: Partial<Ste
   if (changed && (changed.state === 'sent' || changed.state === 'failed')) {
     steerFates.set(note, changed)
     steerWaiters.get(note)?.(changed)
+    await settleMark($, `note-${note}`)
   }
 }
 
@@ -4068,16 +4244,37 @@ const steerFates = new Map<string, Steer>()
 /** What became of a note: Codex has it, or it failed; nothing when it is still on its way after `ms`. */
 async function steerSettled($: Engine, note: string, ms: number) {
   // Codex may have had it before anyone waited.
-  const known = steerFates.get(note)
-  if (known) return known
-  let settle: (s: Steer | undefined) => void = () => undefined
-  const settled = new Promise<Steer | undefined>(resolve => (settle = resolve))
-  const timer = $.clock.after(ms, () => settle(undefined))
-  steerWaiters.set(note, s => settle(s))
-  const fate = await settled
-  timer.cancel()
-  steerWaiters.delete(note)
-  return fate
+  return waitSettled($, `note-${note}`, ms, () => steerFates.get(note))
+}
+
+/** Marks a call is waiting on, by name: only these get a file when they settle. */
+const waitingMarks = new Set<string>()
+
+function markPath(mark: string) {
+  return joinPath(host.home, '.claude', 'claudex', `wait-${mark}.done`)
+}
+
+/**
+ * Waits for something another part of the mod settles (a note handed over, a side question answered). A hook may
+ * spend only 10 seconds of its own time, and waiting on a promise counts: the engine dropped such calls ("no hook
+ * answered"). A process in flight does not count, so the wait is a helper's, which returns when the mark's file
+ * appears (settleMark writes it) or the time is up. Without a home folder it does not wait.
+ */
+async function waitSettled<T>($: Engine, mark: string, ms: number, known: () => T | undefined): Promise<T | undefined> {
+  const now = known()
+  if (now || !host.home) return now
+  waitingMarks.add(mark)
+  try {
+    if (!known()) await nodeScript($, 'await-file.mjs', [markPath(mark), String(ms)], ms + 15_000)
+  } catch {}
+  waitingMarks.delete(mark)
+  void $.process.run(host.windows ? ['cmd', '/c', 'del', '/q', markPath(mark)] : ['rm', '-f', markPath(mark)]).catch(() => undefined)
+  return known()
+}
+
+/** Tells a waiting call its thing has settled. */
+async function settleMark($: Engine, mark: string) {
+  if (waitingMarks.has(mark) && host.home) await $.fs.write(markPath(mark), String(Date.now())).catch(() => undefined)
 }
 
 /** Notes handed to a bridge: once each, whichever dispatch gets there first. */
@@ -4236,46 +4433,21 @@ async function setAside($: Engine, id: string, aside: string, fields: Partial<As
   if (changed && changed.state !== 'asking') {
     asideFates.set(aside, changed)
     asideWaiters.get(aside)?.(changed)
-    // A call waiting on it watches for this file (see asideSettled).
-    if (host.home) await $.fs.write(asideMark(aside), String(Date.now())).catch(() => undefined)
+    await settleMark($, `aside-${aside}`)
   }
-}
-
-/** The file that says a side question has settled, for a call that waits on it. */
-function asideMark(aside: string) {
-  return joinPath(host.home, '.claude', 'claudex', `aside-${aside}.done`)
 }
 
 /** What became of a side question, or nothing when there is no answer after `ms`. */
 async function asideSettled($: Engine, aside: string, ms: number) {
-  const known = asideFates.get(aside)
-  if (known) return known
-  // A hook may spend only 10 seconds of its own time, and waiting on a promise counts: the engine dropped the
-  // call ("no hook answered"). A process in flight does not count, so the wait is a helper's, which returns
-  // when the answer's file appears (setAside writes it) or the time is up.
-  if (host.home) {
-    try {
-      await nodeScript($, 'await-file.mjs', [asideMark(aside), String(ms)], ms + 15_000)
-    } catch {}
-    void $.process.run(host.windows ? ['cmd', '/c', 'del', '/q', asideMark(aside)] : ['rm', '-f', asideMark(aside)]).catch(() => undefined)
-    return asideFates.get(aside)
-  }
-  let settle: (a: Aside | undefined) => void = () => undefined
-  const settled = new Promise<Aside | undefined>(resolve => (settle = resolve))
-  const timer = $.clock.after(ms, () => settle(undefined))
-  asideWaiters.set(aside, a => settle(a))
-  const fate = await settled
-  timer.cancel()
-  asideWaiters.delete(aside)
-  return fate
+  return waitSettled($, `aside-${aside}`, ms, () => asideFates.get(aside))
 }
 
 /** Why a side question cannot go to this round, or nothing when it can. */
-function asideProblem(c: Consult) {
+function asideProblem(c: Consult, head?: Consult) {
   if (!WAITING.has(c.status)) return `Codex already finished ${c.thread}: its result has what it found.`
   if (!ours(c)) return `Codex is working on ${c.thread} in another chat; ask from there.`
   if (c.kind === 'council') return `${c.thread} is a council round: Codex's score stays sealed until your seat is in, so it takes no side questions while it scores.`
-  if (c.kind === 'joint' || c.kind === 'compare') return `${c.thread} is a joint review: Codex looks on its own until your findings are in, so it takes no side questions meanwhile.`
+  if ((c.kind === 'joint' || c.kind === 'compare') && !head?.mine) return `${c.thread} is a joint review: Codex looks on its own until your findings are in, so it takes no side questions meanwhile.`
   return undefined
 }
 
@@ -4286,7 +4458,7 @@ export async function askAside($: Engine, id: string, question: string, from: As
   const clean = question.trim()
   if (!clean) return { ok: false, message: 'Write the question first.' }
   if (clean.length > ASIDE_MAX) return { ok: false, message: `That is ${clean.length.toLocaleString('en')} characters; a side question takes up to ${ASIDE_MAX.toLocaleString('en')}. Ask something shorter.` }
-  const problem = asideProblem(c)
+  const problem = asideProblem(c, threadOf(await all($), c.thread)[0])
   if (problem) return { ok: false, message: problem }
   if (!bridges.has(id)) return { ok: false, message: `Codex has not started on ${c.thread} yet; ask once it is working.` }
   const aside: Aside = { id: `Q${shortId().slice(0, 6).toUpperCase()}`, from, question: clean, at: Date.now(), state: 'asking', ...(toolUseId ? { toolUseId } : {}) }
@@ -4687,6 +4859,18 @@ const literal = (paths: string[]) => paths.map(p => `:(literal)${p}`)
 
 /** Takes some of a task's files into the working tree: their part of the diff, made in its worktree. */
 /** Takes some of a task's files into the working tree: their part of the diff, made in its worktree. Returns that patch. */
+/**
+ * Where a task's patch applies: the repository's root, whose paths the patch carries (the worktree is the whole
+ * repository). Run from a folder inside it, git apply skips every file outside that folder and still says ok.
+ */
+async function taskRoot($: Engine, c: Consult | undefined) {
+  const at = roundCwd(c)
+  const top = await git($, ['rev-parse', '--show-toplevel'], at)
+  const root = top.ok ? top.out.trim().split(/\r?\n/).pop()?.trim() : ''
+  if (!root) throw new Error(`Could not find the git repository of ${at} (${cut(top.err || 'git rev-parse failed', 200)}): nothing applied, the worktree is kept.`)
+  return root
+}
+
 async function applyPart($: Engine, c: Consult, work: Work, keep: string[]) {
   if (work.gone) throw new Error("The task's worktree was cleaned up, so it can only be applied whole.")
   // One patch per round, kept: an undo takes out exactly what went in.
@@ -4694,9 +4878,9 @@ async function applyPart($: Engine, c: Consult, work: Work, keep: string[]) {
   await stageTask($, work)
   const made = await git($, ['diff', '--cached', '--binary', '--no-renames', work.base, `--output=${part}`, '--', ...literal(keep)], work.worktree)
   if (!made.ok) throw new Error(cut(made.err || 'Could not cut the diff down to those files.', 300))
-  const check = await git($, ['apply', '--check', '--whitespace=nowarn', part])
+  const check = await git($, ['apply', '--check', '--whitespace=nowarn', part], await taskRoot($, c))
   if (!check.ok) throw new Error(`Those files no longer apply cleanly: ${cut(check.err, 300)}`)
-  const applied = await git($, ['apply', '--whitespace=nowarn', part])
+  const applied = await git($, ['apply', '--whitespace=nowarn', part], await taskRoot($, c))
   if (!applied.ok) throw new Error(cut(applied.err || 'git apply failed.', 300))
   return part
 }
@@ -4736,13 +4920,13 @@ export async function settleTask($: Engine, given: string, action: 'apply' | 'di
     left = chosen ? chosen.files.filter(p => !chosen.picked.includes(p)) : []
     if (chosen && left.length) appliedPatch = await applyPart($, c, work, chosen.picked)
     else {
-      const check = await git($, ['apply', '--check', '--whitespace=nowarn', work.patch as string])
+      const check = await git($, ['apply', '--check', '--whitespace=nowarn', work.patch as string], await taskRoot($, c))
       if (!check.ok) {
         await patch($, id, x => ({ ...x, task: { ...work, state: 'conflict', problem: cut(check.err || 'The diff no longer applies.', 400) } }))
         await persist($)
         throw new Error(`The diff no longer applies cleanly: ${cut(check.err, 300)}`)
       }
-      const applied = await git($, ['apply', '--whitespace=nowarn', work.patch as string])
+      const applied = await git($, ['apply', '--whitespace=nowarn', work.patch as string], await taskRoot($, c))
       if (!applied.ok) throw new Error(cut(applied.err || 'git apply failed.', 300))
       appliedPatch = work.patch
     }
@@ -4798,16 +4982,17 @@ export async function undoTask($: Engine, thread: string) {
     return
   }
   const patches = rounds.flatMap(c => (c.task?.appliedPatch ? [c.task.appliedPatch] : [])).reverse()
+  const root = await taskRoot($, head)
   if (!patches.length) {
     $.ui.toast("There's no record of what went in, so it can't be undone from here")
     return
   }
   const out: string[] = []
   for (const p of patches) {
-    const check = await git($, ['apply', '-R', '--check', '--whitespace=nowarn', p])
-    const done = check.ok && (await git($, ['apply', '-R', '--whitespace=nowarn', p])).ok
+    const check = await git($, ['apply', '-R', '--check', '--whitespace=nowarn', p], root)
+    const done = check.ok && (await git($, ['apply', '-R', '--whitespace=nowarn', p], root)).ok
     if (!done) {
-      for (const q of [...out].reverse()) await git($, ['apply', '--whitespace=nowarn', q])
+      for (const q of [...out].reverse()) await git($, ['apply', '--whitespace=nowarn', q], root)
       $.ui.toast(`Can't undo ${thread} cleanly: the files it changed have changed since. Nothing was touched.`, { timeoutMs: 8000 })
       return
     }
@@ -5079,6 +5264,8 @@ export async function startReply(
       : r.kind === 'recheck'
       ? `Re-check the findings against the changed code.${r.message ? ` ${r.message}` : ''}`
       : [disputes.length ? `Disputes ${disputes.map(d => d.id).join(', ')}.` : '', r.message ?? ''].filter(Boolean).join(' ')
+  // A model of the other partner is not this conversation's: it carries on with its own.
+  const replyModel = r.model && (partnerOfModel(r.model) ?? partnerOf(last)) === partnerOf(last) ? r.model : last.model
   const consult: Consult = {
     id: `${thread}-${round}`,
     thread,
@@ -5091,8 +5278,8 @@ export async function startReply(
     context: disputes.length ? disputes.map(d => `${d.id}: ${d.reason}`).join('\n') : undefined,
     scope: head.scope,
     ...(last.partner ? { partner: last.partner } : {}),
-    model: r.model ?? last.model,
-    effort: r.effort ?? (r.kind === 'recheck' ? recheckEffort(last.effort, modelEfforts(await read($, info), r.model ?? last.model)) : last.effort),
+    model: replyModel,
+    effort: r.effort ?? (r.kind === 'recheck' ? recheckEffort(last.effort, partnerOf(last) === 'gemini' ? ((await read($, gemini))?.models.find(m => m.id === replyModel)?.efforts ?? []) : modelEfforts(await read($, info), replyModel)) : last.effort),
     codexThread,
     chat: thisChat() || undefined,
     cwd: host.cwd || undefined,
@@ -5205,19 +5392,21 @@ async function startNextQueued($: Engine) {
 }
 
 /** Runs a stopped or failed round again, as it was first sent. */
-export async function retryConsult($: Engine, id: string) {
+export async function retryConsult($: Engine, id: string, background = false): Promise<string | undefined> {
   const c = await find($, id)
-  if (!c?.sent || WAITING.has(c.status)) return
+  if (!c?.sent) return 'That round has nothing to run again.'
+  if (WAITING.has(c.status)) return `${c.thread} is running already.`
   // Its last run still winding down (or still making its worktree): the retry waits for it to have gone.
   // Here or in the chat that ran it (a mark left by a restart here means nothing: nothing runs).
   if (running.has(id) || active.has(id) || (c.draining && !ours(c))) {
-    $.ui.toast(`Its last run is still winding down${ours(c) ? '' : ' in its own chat'}: try again in a moment.`, { timeoutMs: 5000 })
-    return
+    const why = `Its last run is still winding down${ours(c) ? '' : ' in its own chat'}: try again in a moment.`
+    $.ui.toast(why, { timeoutMs: 5000 })
+    return why
   }
   const away = elsewhereProblem(await all($), c.thread)
   if (away) {
     $.ui.toast(away, { timeoutMs: 7000 })
-    return
+    return away
   }
   stopping.delete(id)
   // A fresh attempt: nothing of the last run's two-way line, plan check or clash warnings carries over.
@@ -5227,7 +5416,10 @@ export async function retryConsult($: Engine, id: string) {
     ...x,
     // Run from here, it is this chat's now.
     chat: thisChat() || x.chat,
-    cwd: host.cwd || x.cwd,
+    // Its own project: a retry after the chat moved on still runs where it was asked.
+    cwd: x.cwd || host.cwd,
+    // A retry from a tool call that returns at once: its result comes as a message, as for any background round.
+    ...(background ? { background: true } : {}),
     status: 'sending',
     error: undefined,
     stalled: false,
@@ -5259,6 +5451,45 @@ export async function retryConsult($: Engine, id: string) {
     task: x.kind === 'task' ? (x.round > 1 && x.task ? { worktree: x.task.worktree, base: x.task.base, patch: x.task.patch, applied: x.task.applied, state: 'working' as const, ...carried(x.task) } : undefined) : x.task,
   }))
   launch($, id, c.sent)
+  return undefined
+}
+
+/**
+ * Claude runs a failed or stopped round again itself (the person is rarely there to press Retry): the thread's
+ * latest round, and in a council of three its other half's too when that one failed. Words for Claude.
+ */
+async function retryThread($: Engine, thread: string, goAhead = false): Promise<{ ok: boolean; text: string }> {
+  const list = await all($)
+  const id = thread.trim().toUpperCase().replace(/-\d+$/, '')
+  const rounds = threadOf(list, id)
+  if (!rounds.length) return { ok: false, text: `There is no conversation, task or council ${id}.` }
+  // A council that was ended stays ended: nothing of it runs again.
+  const ended = councilState(list, id)?.spec.ended
+  if (ended) return { ok: false, text: `Council ${id} was ended${ended.why ? ` (${ended.why})` : ''}: start a new council to score the work again.` }
+  // Only a council of three runs both halves; a pair's half is the one named (Gemini's by its own id).
+  const twin = rounds[0]?.council ? councilState(list, rounds[0].twin ?? '')?.head.thread : undefined
+  const targets = [id, ...(twin ? [twin] : [])]
+  const done: string[] = []
+  const problems: string[] = []
+  const skipped: string[] = []
+  for (const t of targets) {
+    const last = threadOf(list, t).slice(-1)[0] as Consult
+    if (last.status !== 'failed' && last.status !== 'stopped') {
+      // Only worth saying when nothing at all is run again (a council of three's other half may be the failed one).
+      skipped.push(`${t}'s latest round did not fail (${last.status}): nothing to run again.`)
+      continue
+    }
+    const stop = await guard($, goAhead, [partnerOf(last)])
+    if (stop) {
+      problems.push(`${t}: ${stop}`)
+      continue
+    }
+    const why = await retryConsult($, last.id, true)
+    if (why) problems.push(`${t}: ${why}`)
+    else done.push(voice(last, `${t} round ${last.round} runs again with Codex (${last.model}); its result comes as a message as before.`))
+  }
+  if (!done.length && !problems.length) problems.push(...skipped)
+  return { ok: done.length > 0, text: [...done, ...problems].join(' ') }
 }
 
 async function flagStalls($: Engine) {
@@ -5376,37 +5607,61 @@ export async function submitMine($: Engine, thread: string, found: Omit<Finding,
 }
 
 /** Unseals Codex's first round and starts the comparison round. */
+/** Councils whose next round is being started (by the id shown): one move at a time. */
+const advancing = new Set<string>()
+
+/** Joint reviews whose comparison is being started: claimed before the first wait, so two callers never start two. */
+const comparing = new Set<string>()
+
 async function compareNotes($: Engine, thread: string) {
-  const list = await all($)
-  const head = threadOf(list, thread)[0]
-  if (!head?.mine || head.status !== 'done' || threadOf(list, thread).some(c => c.kind === 'compare')) return
-  await patch($, head.id, c => ({ ...c, sealed: false }))
+  // Codex finishing and Claude's findings landing at the same moment both get here: one starts it.
+  if (comparing.has(thread)) return
+  comparing.add(thread)
   try {
+    const list = await all($)
+    const head = threadOf(list, thread)[0]
+    if (!head?.mine || head.status !== 'done' || threadOf(list, thread).some(c => c.kind === 'compare')) return
+    await patch($, head.id, c => ({ ...c, sealed: false }))
     const { consult, prompt } = await startReply($, thread, { kind: 'compare', from: 'claude', disputes: [], background: true })
     launch($, consult.id, prompt)
   } catch (err) {
     $.ui.toast(`Could not start the comparison: ${cut(message(err), 80)}`)
+  } finally {
+    comparing.delete(thread)
   }
 }
 
 function findingLines(findings: Finding[], c?: Consult) {
   const lines: string[] = []
-  if (c?.summary) lines.push(`Codex's summary: ${c.summary}`)
+  if (c?.summary) lines.push(`${nameOf(c)}'s summary: ${c.summary}`)
   if (!findings.length) lines.push('(no findings)')
   for (const f of findings) {
     lines.push(`${f.id} [${f.severity}] ${f.title}${f.file ? ` — ${where(f)}` : ''}`, `   ${f.detail}`)
     if (f.suggestion) lines.push(`   Suggested fix: ${f.suggestion}`)
   }
-  if (c?.answer) lines.push('', "Codex's proposed solution:", c.answer)
+  if (c?.answer) lines.push('', `${nameOf(c)}'s proposed solution:`, c.answer)
   return lines.join('\n')
 }
 
 /** The solution Claude and Codex agreed on closes a joint review. */
 export async function recordAgreed($: Engine, thread: string, text: string) {
-  const head = threadOf(await all($), thread)[0]
+  const list0a = await all($)
+  const head = threadOf(list0a, thread)[0]
   if (!head) throw new Error(`No Codex conversation ${thread}.`)
   if (head.kind !== 'joint') throw new Error(`${thread} is not a joint review.`)
-  await patch($, head.id, c => ({ ...c, agreed: text.trim() }))
+  // A three-way joint review is two halves: both close with the one solution, once both have compared notes.
+  const group = groupThreads(await all($), thread)
+  const pending = group.filter(t => {
+    const rounds = threadOf(list0a, t)
+    return rounds.some(c => WAITING.has(c.status)) || !rounds.some(c => c.kind === 'compare' && c.status === 'done')
+  })
+  if (group.length > 1 && pending.length) {
+    throw new Error(`Not yet: ${pending.map(t => `${nameOf(threadOf(list0a, t)[0])}'s comparison (${t})`).join(' and ')} ${pending.length > 1 ? 'have' : 'has'} not come back. Record the agreement once both partners have compared notes with yours.`)
+  }
+  for (const t of group) {
+    const h = threadOf(await all($), t)[0]
+    if (h?.kind === 'joint') await patch($, h.id, c => ({ ...c, agreed: text.trim() }))
+  }
   await persist($)
 }
 
@@ -5429,11 +5684,14 @@ async function setFindingApplied($: Engine, thread: string, findingId: string) {
 }
 
 export async function setFindingState($: Engine, thread: string, findingId: string, state: Finding['state']) {
+  const group = groupThreads(await all($), thread)
   await writeConsults($, list =>
     list.map(c =>
       c.thread === thread
         ? { ...c, findings: c.findings.map(f => (f.id === findingId ? { ...f, state } : f)), mine: c.mine?.map(f => (f.id === findingId ? { ...f, state } : f)) }
-        : c,
+        : group.includes(c.thread) && c.mine?.some(f => f.id === findingId)
+          ? { ...c, mine: c.mine.map(f => (f.id === findingId ? { ...f, state } : f)) }
+          : c,
     ),
   )
   await persist($)
@@ -5454,9 +5712,14 @@ export async function recordTriage(
   const unknown = verdicts.filter(v => !known.has(v.id)).map(v => v.id)
   if (unknown.length) throw new Error(`Unknown finding ${unknown.join(', ')} in ${threadId}. Its findings: ${[...known].join(', ') || 'none'}.`)
   const latest = rounds[rounds.length - 1] as Consult
+  // Claude's own findings are shared by a pair's two halves: their state goes to both.
+  const group = groupThreads(list, threadId)
   await writeConsults($, current =>
     current.map(c => {
-      if (c.thread !== threadId) return c
+      if (c.thread !== threadId) {
+        if (!group.includes(c.thread) || !c.mine?.length) return c
+        return { ...c, mine: c.mine.map(f => verdicts.find(x => x.id === f.id && x.state) ? { ...f, state: verdicts.find(x => x.id === f.id)?.state as Finding['state'] } : f) }
+      }
       const findings = c.findings.map(f => {
         const v = verdicts.find(x => x.id === f.id)
         return v ? { ...f, stance: v.stance, note: v.note || f.note, state: v.state ?? f.state } : f
@@ -5482,8 +5745,8 @@ function councilTwinLine(c: Consult, list: Consult[]) {
   const other = head?.twin ? councilState(list, head.twin) : undefined
   if (!other) return ''
   const them = nameOf(other.head)
-  const where = other.phase === 'passed' ? 'has passed' : other.phase === 'ended' ? 'has ended' : other.revealed ? `stands at ${bothScores(other.board[other.n - 1] as CouncilMark).replace('Codex', them)} in round ${other.n}` : `is on round ${other.n}`
-  return `This is one of two councils side by side (a council of three): ${them}'s council ${other.head.thread} ${where}. The work is ready when both pass; between rounds, fix what both found, then call next on each with its own finding ids.`
+  const where = other.phase === 'passed' ? 'has passed' : other.phase === 'ended' ? 'has ended' : other.revealed ? `stands at ${bothScores(other.board[other.n - 1] as CouncilMark, partnerOf(other.head))} in round ${other.n}` : `is on round ${other.n}`
+  return `This is one of two councils side by side (a council of three): ${them}'s council ${other.head.thread} ${where}. The work is ready when both pass; between rounds, fix what both found, then call next once, on council ${shownThread(list, c.thread)}, with all you fixed and declined (F for Codex's, G for Gemini's, C for yours): it moves both councils.`
 }
 
 /** A round asked of both partners side by side: where the other's stands, and how to weigh the two. */
@@ -5510,6 +5773,12 @@ export function resultText(c: Consult, list: Consult[]) {
   return twin ? `${text}\n\n${twin}` : text
 }
 
+/** Pictures that did not reach the partner, as its bridge said: weigh its answer knowing it did not see them. */
+function picturesMissed(c: Consult) {
+  const n = c.notices?.find(x => x.kind === 'pictures')
+  return n ? `${n.text}. Weigh its answer knowing it did not see those; send fewer or smaller ones next round if they matter.` : ''
+}
+
 function resultBody(c: Consult, list: Consult[]) {
   const lines: string[] = []
   if (c.kind === 'task') return taskText(c, fixList(threadOf(list, c.thread)[0]))
@@ -5520,8 +5789,11 @@ function resultBody(c: Consult, list: Consult[]) {
     if (text) return text
   }
   const head = say(c)`Codex (${c.model}, ${c.effort} reasoning) answered conversation ${c.thread}${c.round > 1 ? `, round ${c.round} (${KIND_LABEL[c.kind].toLowerCase()})` : ''}`
-  if (c.status === 'failed' || c.status === 'stopped') return `${head.replace('answered', 'did not answer')}: ${c.error ?? c.status}.`
+  if (c.status === 'failed' || c.status === 'stopped')
+    return `${head.replace('answered', 'did not answer')}: ${c.error ?? c.status}.${c.status === 'failed' && c.sent ? ` To run it again yourself, once: ${ASK} (reply_to "${c.thread}", retry: true); if it fails again, tell the user.` : ''}`
   lines.push(`${head} after ${elapsed(c)}, having read ${plural(c.files.length, 'file')}.`)
+  const missed = picturesMissed(c)
+  if (missed) lines.push(missed)
   lines.push(...steerLines(c))
   lines.push(`Verdict: ${c.verdict ? VERDICT_LABEL[c.verdict] : 'none'}`)
   if (c.summary) lines.push(`Summary: ${c.summary}`)
@@ -5579,7 +5851,8 @@ function jointText(c: Consult, list: Consult[]) {
   const t = jointTally(list, c.thread)
   const head = t.head as Consult
   const tag = `Joint review ${c.thread}`
-  if (c.status === 'failed' || c.status === 'stopped') return say(c)`${tag}: Codex did not answer (${c.error ?? c.status}). The user can retry it from its card.`
+  if (c.status === 'stopped') return say(c)`${tag}: Codex's look was stopped. Start nothing again unless the user asks (then ${ASK} reply_to "${c.thread}", retry: true).`
+  if (c.status === 'failed') return say(c)`${tag}: Codex did not answer (${c.error ?? c.status}). Run it again yourself, once: ${ASK} (reply_to "${c.thread}", retry: true); if it fails again, tell the user.`
   if (c.kind === 'joint') {
     if (!head.mine) {
       return say(c)`${tag}: Codex finished its own review after ${elapsed(c)} (${plural(c.findings.length, 'finding')}, sealed). Finish your own review, then send it with ${ASK} (reply_to "${c.thread}", mine: your findings, my_take: your proposed solution). Codex's findings open once yours are in.`
@@ -5623,7 +5896,8 @@ function jointText(c: Consult, list: Consult[]) {
 
 function taskText(c: Consult, fixes: Fix[] = []) {
   const work = c.task
-  if (c.status === 'failed' || c.status === 'stopped' || !work) return say(c)`Codex task ${c.thread} did not finish: ${c.error ?? c.status}.`
+  if (c.status === 'failed' || c.status === 'stopped' || !work)
+    return say(c)`Codex task ${c.thread} did not finish: ${c.error ?? c.status}.${c.status === 'failed' && c.sent ? ` To run it again yourself, once: ${APPLY} (task "${c.thread}", action "retry"); if it fails again, tell the user.` : ''}`
   const lines = [say(c)`Codex (${c.model}, ${c.effort} reasoning) finished task ${c.thread} after ${elapsed(c)}, in its own worktree.`, ...steerLines(c)]
   if (c.summary) lines.push(`Summary: ${c.summary}`)
   if (work.state === 'empty') {
@@ -5705,7 +5979,7 @@ async function announce($: Engine, c: Consult) {
   if (c.status === 'stopped') toast = ''
   else if (c.status !== 'done') toast = say(c)`Codex could not finish — ${cut(c.title, 40)}`
   else if (council && !c.seat) toast = say(c)`Codex has scored round ${council.n} · sealed until Claude's seat is in — ${cut(c.title, 30)}`
-  else if (council) toast = council.phase === 'passed' ? `The council passes · ${bothScores({ claude: c.seat?.score, codex: c.score })} — ${cut(c.title, 34)}` : `Council round ${council.n} · ${bothScores({ claude: c.seat?.score, codex: c.score })} · bar ${council.target} — ${cut(c.title, 30)}`
+  else if (council) toast = council.phase === 'passed' ? `The council passes · ${bothScores({ claude: c.seat?.score, codex: c.score }, partnerOf(c))} — ${cut(c.title, 34)}` : `Council round ${council.n} · ${bothScores({ claude: c.seat?.score, codex: c.score }, partnerOf(c))} · bar ${council.target} — ${cut(c.title, 30)}`
   else if (c.kind === 'task' && codexBuilds && loop)
     toast = c.task?.state === 'ready' ? say(c)`Codex finished round ${loop.round} · Claude reviews it — ${cut(c.title, 30)}` : say(c)`Codex changed nothing in round ${loop.round} — ${cut(c.title, 34)}`
   else if (c.kind === 'task') toast = c.task?.state === 'ready' ? say(c)`Codex finished the task · Claude checks it and applies it — ${cut(c.title, 32)}` : say(c)`Codex made no changes — ${cut(c.title, 40)}`
@@ -5726,6 +6000,7 @@ async function announce($: Engine, c: Consult) {
   }
   if (codexBuilds && loop) {
     if (c.status === 'done' && c.task) await handTo(`[claudex] ${withJob(loopReviewText(c, loop))}`)
+    else if (c.status === 'failed') await handTo(`[claudex] ${withJob(taskText(c))}`)
     return
   }
   // A finished task is Claude's to check and apply, whoever started it; other answers go to Claude when it asked.
@@ -6331,6 +6606,17 @@ export function allFindings(list: Consult[], thread: string) {
   return [...threadFindings(list, thread).map(f => ({ f, mine: false })), ...(head?.mine ?? []).map(f => ({ f, mine: true }))]
 }
 
+/**
+ * A thread's findings with its other half's (a pair, a council of three), Claude's own once: both halves keep
+ * Claude's findings, so counting each half's would show every C finding twice.
+ */
+export function groupFindings(list: Consult[], thread: string) {
+  const own = allFindings(list, thread)
+  const twin = threadOf(list, thread)[0]?.twin
+  if (!twin || !threadOf(list, twin).length) return own
+  return [...own, ...threadFindings(list, twin).map(f => ({ f, mine: false, thread: twin }))]
+}
+
 /** The brief for a fix task: one finding, or several (each named with its conversation, as their ids repeat). */
 function fixesBrief(items: { f: Finding; head: Consult }[]) {
   const [one] = items
@@ -6387,7 +6673,7 @@ export async function askFixes($: Engine, picked: { thread: string; finding: str
     warnings: [],
   }
   if (items.length > 8) pending.warnings.push(`That is ${items.length} findings in one task: a big diff to review. Fewer at a time are easier to check.`)
-  const warn = await usageWarning($)
+  const warn = await quotaWarning($)
   if (warn) pending.warnings.push(`${warn}.`)
   await openPane($, { start: JSON.stringify(pending), draft: '' })
 }
@@ -6534,8 +6820,9 @@ async function userVisual($: Engine, text: string) {
     targets,
   }
   const { consult, prompt } = await startFirst($, start)
-  launch($, consult.id, prompt)
+  // Both halves linked before either runs: a pair is one from its first step.
   if (who[1]) await twinOf($, consult, start, who[1])
+  launch($, consult.id, prompt)
   await setView($, { tab: 'talk', thread: consult.thread, showActivity: '', showBrief: '', start: '', draft: '' })
 }
 
@@ -6589,7 +6876,7 @@ const STANCE = {
 const POSITION_COLOUR = { concede: GOOD, hold: BAD, refine: WARN } as const
 
 /** The models offered when Codex has not said which it has (see info). */
-const MODELS = ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra']
+const MODELS = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra']
 /** Pictures need little reasoning: the image tool does the drawing. */
 const IMAGE_EFFORT = 'low'
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
@@ -6905,7 +7192,7 @@ function MidRun(el: Elements, c: Consult) {
         </Text>,
         a.answer ? (
           <Box flexDirection="column" marginTop={1}>
-            {Speaker(el, a.by === 'user' ? 'user' : 'claude', 'codex', a.state === 'closed' ? 'answered · the run ended before Codex took it' : a.answeredAt ? `${agoShort(a.answeredAt)} · answered` : 'answered')}
+            {Speaker(el, a.by === 'user' ? 'user' : 'claude', partnerOf(c), a.state === 'closed' ? `answered · the run ended before ${nameOf(c)} took it` : a.answeredAt ? `${agoShort(a.answeredAt)} · answered` : 'answered')}
             <Text wrap="wrap" dimColor={a.state === 'closed'}>
               {a.answer}
             </Text>
@@ -7294,8 +7581,8 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
   const lane = (who: 'claude' | 'codex', text: string, colour?: string) => (
     <Box key={`lane-${thread}-${who}`} flexDirection="row" gap={1}>
       <Box width={7} flexShrink={0}>
-        <Text bold color={who === 'claude' ? CLAUDE : CODEX}>
-          {who === 'claude' ? 'Claude' : 'Codex'}
+        <Text bold color={who === 'claude' ? CLAUDE : colourOf(head)}>
+          {who === 'claude' ? 'Claude' : nameOf(head)}
         </Text>
       </Box>
       <Box flexShrink={1}>
@@ -7312,7 +7599,15 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
       : `${STATUS_TEXT[head.status].toLowerCase()}${head.error ? `: ${head.error}` : ''}`
   const latest = [...rounds].reverse().find(c => c.status === 'done' && c.answer && c.kind !== 'joint')
   const finding = (f: Finding, mine: boolean) =>
-    FindingView($, el, f, { thread, full, open: opened.includes(`${thread}:${f.id}`), mine, same: mine ? f.match?.same : undefined })
+    FindingView($, el, f, {
+      thread,
+      full,
+      open: opened.includes(`${thread}:${f.id}`),
+      mine,
+      same: mine ? f.match?.same : undefined,
+      // Open ones can be fixed or dismissed right here, once the looks are compared.
+      ...(full && head.mine && f.state === 'open' ? { actions: FixActions($, el, thread, f, mine, true, false, true, partnerOf(head)) } : {}),
+    })
   const group = (title: string, items: unknown[], colour?: string) =>
     items.length ? (
       <Box key={`group-${thread}-${title}`} flexDirection="column" marginTop={1}>
@@ -7328,7 +7623,7 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
       {lane('codex', codexLane, head.status === 'failed' ? BAD : undefined)}
       {sealed && head.findings.length > 0 && (
         <Box flexDirection="row" gap={2} marginTop={1}>
-          <Text dimColor>Codex's findings stay sealed so Claude's review stays independent.</Text>
+          <Text dimColor>{nameOf(head)}'s findings stay sealed so Claude's review stays independent.</Text>
           <Button key={`peek-${thread}`} plain dimColor label="Peek" onPress={() => void toggleIn($, 'open', `peek:${thread}`)} />
         </Box>
       )}
@@ -7339,7 +7634,7 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
               [
                 [t.both.length, 'both found', GOOD],
                 [t.onlyClaude.length, 'only Claude', CLAUDE],
-                [t.onlyCodex.length, 'only Codex', CODEX],
+                [t.onlyCodex.length, `only ${nameOf(head)}`, colourOf(head)],
                 [t.argued.length, 'still argued', t.argued.length ? WARN : undefined],
               ] as [number, string, string | undefined][]
             ).map(([n, label, colour]) => (
@@ -7358,7 +7653,7 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
           )}
           {group('Both found', t.both.map(f => finding(f, true)), GOOD)}
           {group('Only Claude', t.onlyClaude.map(f => finding(f, true)), CLAUDE)}
-          {group('Only Codex', t.onlyCodex.map(f => finding(f, false)), CODEX)}
+          {group(`Only ${nameOf(head)}`, t.onlyCodex.map(f => finding(f, false)), colourOf(head))}
         </Box>
       ) : (
         !sealed && head.status === 'done' && head.findings.map(f => finding(f, false))
@@ -7377,7 +7672,7 @@ function JointView($: Engine, el: Elements, list: Consult[], thread: string, ful
               key={`proposal-${thread}`}
               plain
               dimColor
-              label={opened.includes(`proposal:${thread}`) ? "▾ Codex's latest proposal" : "▸ Codex's latest proposal"}
+              label={opened.includes(`proposal:${thread}`) ? `▾ ${nameOf(head)}'s latest proposal` : `▸ ${nameOf(head)}'s latest proposal`}
               onPress={() => void toggleIn($, 'open', `proposal:${thread}`)}
             />
             {opened.includes(`proposal:${thread}`) && (Markdown ? <Markdown text={cut(latest.answer, 6000)} /> : <Text wrap="wrap">{latest.answer}</Text>)}
@@ -7939,8 +8234,10 @@ function FindingsTab($: Engine, el: Elements, surface: string, list: Consult[], 
   const every = threads.flatMap(t => {
     const head = threadOf(list, t)[0] as Consult
     if (head.kind === 'task') return []
+    // Claude's own findings once, under the shown half (both halves of a pair keep them).
+    const second = isSecondHalf(list, t)
     return allFindings(list, t)
-      .filter(x => x.f.state === 'open')
+      .filter(x => x.f.state === 'open' && !(second && x.mine))
       .map(x => ({ ...x, thread: t, head }))
   })
   // All chats', or this chat's alone: the same choice as the other tabs.
@@ -8230,7 +8527,9 @@ function spritesOf(c?: { partner?: Partner } | null): Record<string, Sprite> | u
 export function tint(svg: string, c?: { partner?: Partner; title?: string } | null) {
   if (partnerOf(c) !== 'gemini') return svg
   const keep = c?.title ? escapeXml(c.title) : ''
-  const out = svg.replace(/#8B93F8/gi, GEMINI).replace(/>([^<]*)</g, (m, text: string) => (keep && text.includes(keep) ? m : `>${text.replace(/\bCodex's\b/g, "Gemini's").replace(/\bCodex\b/g, 'Gemini')}<`))
+  const out = svg
+    .replace(/#8B93F8/gi, GEMINI)
+    .replace(/>([^<]*)</g, (m, text: string) => (keep && text.includes(keep) ? m : `>${text.replace(/\bCodex's\b/g, "Gemini's").replace(/\bCodex\b/g, 'Gemini').replace(/\bCODEX\b/g, 'GEMINI')}<`))
   return out
 }
 
@@ -8292,8 +8591,8 @@ function StageView(el: Elements, surface: string, stage: Stage, columns: number 
   if (surface === 'terminal' || !Svg) {
     return (
       <Text color={stage.stampColour ?? colourOf(stage)} bold>
-        {stage.partner === 'gemini' ? '◆ Gemini' : '⬡ Codex'} · {stage.headline}
-        {stage.sub ? ` — ${cut(stage.sub, 80)}` : ''}
+        {stage.partner === 'gemini' ? '◆ Gemini' : '⬡ Codex'} · {voice(stage, stage.headline)}
+        {stage.sub ? ` — ${cut(voice(stage, stage.sub), 80)}` : ''}
       </Text>
     )
   }
@@ -8562,9 +8861,14 @@ function seatFaces(s: CouncilState): { claude: CouncilSeatView; codex: CouncilSe
 }
 
 /** The council's headline: what it comes to, in a line. */
+/** The council's headline, in its partner's name (a council with Gemini says Gemini). */
 function councilHeadline(s: CouncilState) {
+  return voice(s.head, councilHeadlineWords(s))
+}
+
+function councilHeadlineWords(s: CouncilState) {
   const m = s.board[s.n - 1]
-  const both = m?.revealed ? bothScores(m) : ''
+  const both = m?.revealed ? bothScores(m, partnerOf(s.head)) : ''
   switch (s.phase) {
     case 'passed':
       return `${both} — the council passes`
@@ -8607,14 +8911,15 @@ function councilFacts(list: Consult[], s: CouncilState): (string | [string, stri
   const open = found.filter(f => f.state === 'open').length
   const fixed = found.filter(f => f.state === 'fixed').length
   const declined = found.filter(f => f.state === 'dismissed').length
-  const parked = councilParked(s).length
+  const parked = councilParked(s, trioOf(list, s)).length
   const spent = costWords(threadCost(s.rounds))
   if (WAITING.has(last.status)) {
     return [
       ...looks,
       last.between ? [`Claude fixed ${last.between.fixed.length}${last.between.declined.length ? ` · declined ${last.between.declined.length}` : ''}`, CLAUDE] : '',
       last.files.length ? `${plural(last.files.length, 'file')} read` : '',
-      `Codex ${codexName(last.model)}`,
+      // Gemini's model says who already: no "Gemini Gemini 4 Neon".
+      modelLabel(last),
       s.seatIn ? ['Claude: sealed', CLAUDE] : ['Claude reviewing too', CLAUDE],
     ]
   }
@@ -8633,21 +8938,23 @@ function councilFacts(list: Consult[], s: CouncilState): (string | [string, stri
 }
 
 /** Every idea a seat parked, once each, newest round first, with who parked it. */
-function councilParked(s: CouncilState) {
+function councilParked(s: CouncilState, g?: CouncilState) {
   const seen = new Set<string>()
-  const out: { title: string; detail?: string; by: 'claude' | 'codex'; round: number }[] = []
-  s.rounds.forEach((r, i) => {
-    const revealed = s.board[i]?.revealed
-    for (const [by, items] of [['codex', revealed ? (r.parked ?? []) : []], ['claude', r.seat?.parked ?? []]] as const) {
-      for (const p of items) {
-        const key = p.title.toLowerCase().replace(/\W+/g, ' ').trim()
-        if (seen.has(key)) continue
-        seen.add(key)
-        out.push({ ...p, by, round: i + 1 })
+  const out: { title: string; detail?: string; by: 'claude' | Partner; round: number }[] = []
+  for (const h of g ? [s, g] : [s]) {
+    h.rounds.forEach((r, i) => {
+      const revealed = h.board[i]?.revealed
+      for (const [by, items] of [[partnerOf(r), revealed ? (r.parked ?? []) : []], ['claude', r.seat?.parked ?? []]] as const) {
+        for (const p of items) {
+          const key = p.title.toLowerCase().replace(/\W+/g, ' ').trim()
+          if (seen.has(key)) continue
+          seen.add(key)
+          out.push({ ...p, by, round: i + 1 })
+        }
       }
-    }
-  })
-  return out.reverse()
+    })
+  }
+  return out.sort((a, b) => b.round - a.round)
 }
 
 /** The board as the art draws it. */
@@ -8664,10 +8971,16 @@ function councilBoard(list: Consult[], s: CouncilState, at: number, controls = 0
     ...two,
     gemini: seatFaces(g).codex,
     geminiSprite: gLive ? (pool?.think ?? pool?.idle) : g.phase === 'passed' ? (pool?.happy ?? pool?.idle) : g.phase === 'failed' ? (pool?.dizzy ?? pool?.idle) : pool?.idle,
-    marks: s.board.map((m, i) => {
+    // Every round either half has sat (Gemini's may be ahead when Codex's failed or passed).
+    marks: Array.from({ length: Math.max(s.board.length, g.board.length) }, (_, i) => {
+      const m = s.board[i]
       const gm = g.board[i]
-      return { round: m.round, claude: m.claude ?? gm?.claude, codex: m.revealed ? m.codex : undefined, gemini: gm?.revealed ? gm.codex : undefined, revealed: m.revealed || Boolean(gm?.revealed) }
+      return { round: m?.round ?? gm?.round ?? i + 1, claude: m?.claude ?? gm?.claude, codex: m?.revealed ? m.codex : undefined, gemini: gm?.revealed ? gm.codex : undefined, revealed: Boolean(m?.revealed || gm?.revealed) }
     }),
+    // Claude's seat shows as the half that has revealed it does: a failed Codex round must not keep it locked.
+    ...(!s.revealed && g.revealed ? { claude: seatFaces(g).claude } : {}),
+    // The facts of the half that got further (Codex's may have failed its round).
+    ...(g.board.filter(m => m.revealed).length > s.board.filter(m => m.revealed).length || (s.phase === 'failed' && g.phase !== 'failed') ? { facts: councilFacts(list, g) } : {}),
     max: Math.max(s.max, g.max),
     n: Math.max(s.n, g.n),
     phase,
@@ -8784,13 +9097,26 @@ function CouncilChip(el: Elements, surface: string, s: CouncilState, size = 18, 
 function CouncilActions($: Engine, el: Elements, list: Consult[], s: CouncilState, where: string) {
   const { Box, Button } = el
   const thread = s.head.thread
-  const running = s.rounds.find(r => WAITING.has(r.status))
-  const over = s.phase === 'passed' || s.phase === 'ended'
+  // A council of three is one council to the person: its controls read both halves.
+  const g = trioOf(list, s)
+  const halves = g ? [s, g] : [s]
+  const phase = g ? trioPhase(s, g) : s.phase
+  const running = halves.flatMap(h => h.rounds.filter(r => WAITING.has(r.status)))
+  const failed = halves.filter(h => h.phase === 'failed' && h.last.sent)
+  const over = phase === 'passed' || phase === 'ended'
   return (
     <Box key={`council-actions-${where}-${thread}`} flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
-      {running && <Button key={`council-stop-${where}-${thread}`} label={`■ Stop ${nameOf(running)}`} onPress={() => void stopConsult($, running.id)} />}
-      {(s.phase === 'limit' || s.phase === 'stalled') && <Button key={`council-more-${where}-${thread}`} variant="primary" label="Sit 2 more rounds" onPress={() => void grantRounds($, thread, 2)} />}
-      {s.phase === 'failed' && s.last.sent && <Button key={`council-retry-${where}-${thread}`} variant="primary" label="↻ Run the round again" onPress={() => void askRetry($, s.last.id)} />}
+      {running.length > 0 && (
+        <Button
+          key={`council-stop-${where}-${thread}`}
+          label={`■ Stop ${running.length > 1 ? 'both' : nameOf(running[0])}`}
+          onPress={() => void Promise.all(running.map(r => stopConsult($, r.id)))}
+        />
+      )}
+      {(phase === 'limit' || phase === 'stalled') && <Button key={`council-more-${where}-${thread}`} variant="primary" label="Sit 2 more rounds" onPress={() => void grantRounds($, thread, 2)} />}
+      {failed.map(h => (
+        <Button key={`council-retry-${where}-${h.head.thread}`} variant="primary" label={`↻ Run ${failed.length > 1 || g ? `${nameOf(h.head)}'s ` : ''}round again`} onPress={() => void askRetry($, h.last.id)} />
+      ))}
       {over && (
         <Button
           key={`council-copy-${where}-${thread}`}
@@ -8805,9 +9131,14 @@ function CouncilActions($: Engine, el: Elements, list: Consult[], s: CouncilStat
 
 /** The person grants more rounds: the limit goes up, and Claude carries on (past a stall too, as they said so). */
 async function grantRounds($: Engine, thread: string, more: number) {
-  const s = councilState(await all($), thread)
+  const list = await all($)
+  const s = councilState(list, thread)
   if (!s) return
-  await patch($, s.head.id, c => (c.council ? { ...c, council: { ...c.council, rounds: Math.max(c.council.rounds, s.n) + more } } : c))
+  for (const t of groupThreads(list, thread)) {
+    const st = councilState(list, t)
+    if (!st || st.phase === 'passed' || st.phase === 'ended') continue
+    await patch($, st.head.id, c => (c.council ? { ...c, council: { ...c.council, rounds: Math.max(c.council.rounds, st.n) + more } } : c))
+  }
   await persist($)
   await askClaude(
     $,
@@ -8816,7 +9147,8 @@ async function grantRounds($: Engine, thread: string, more: number) {
 }
 
 async function endFromPane($: Engine, thread: string) {
-  await endCouncil($, thread, 'user', 'Ended from the Claudex pane')
+  const group = groupThreads(await all($), thread)
+  for (const t of group) await endCouncil($, t, 'user', 'Ended from the Claudex pane').catch(() => undefined)
   await tellClaude($, `[claudex] The user ended council ${thread} from the Claudex pane. Start no more rounds of it; tell them in a line where it stood.`, thread)
   $.ui.toast(`Council ${thread} ended`)
 }
@@ -8862,9 +9194,9 @@ async function CouncilShots($: Engine, el: Elements, surface: string, c: Consult
 }
 
 /** Each round's pictures, drawn ahead (they read thumbnails), for the council's page. */
-async function councilShotRows($: Engine, el: Elements, surface: string, s: CouncilState) {
+async function councilShotRows($: Engine, el: Elements, surface: string, s: CouncilState, g?: CouncilState) {
   const rows: Record<string, unknown> = {}
-  for (const r of s.rounds) rows[r.id] = await CouncilShots($, el, surface, r)
+  for (const r of [...s.rounds, ...(g?.rounds ?? [])]) rows[r.id] = await CouncilShots($, el, surface, r)
   return rows
 }
 
@@ -8894,7 +9226,7 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
             </Text>
             <Text dimColor> · </Text>
             <Text color={colourOf(c)} bold>
-              Codex {scoreText(mark.codex)}
+              {nameOf(c)} {scoreText(mark.codex)}
             </Text>
           </Text>
         ) : (
@@ -8924,7 +9256,7 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
       {c.seat && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
           {Said(el, CLAUDE, `council-seat-${c.id}`, [
-            Speaker(el, 'claude', 'user', `its seat · ${mark.revealed ? outOf10(c.seat.score) : 'sealed until Codex is in'}`),
+            Speaker(el, 'claude', 'user', `its seat · ${mark.revealed ? outOf10(c.seat.score) : `sealed until ${nameOf(c)} is in`}`),
             mark.revealed && <Text wrap="wrap">{c.seat.summary}</Text>,
             mark.revealed && c.seat.gap && <Text dimColor wrap="wrap">To reach {s.target}: {c.seat.gap}</Text>,
           ])}
@@ -8965,7 +9297,7 @@ function CouncilRound($: Engine, el: Elements, list: Consult[], s: CouncilState,
 function CouncilDetail($: Engine, el: Elements, surface: string, columns: number | undefined, list: Consult[], s: CouncilState, v: View, at: number, shots: Record<string, unknown> = {}) {
   const { Box, Text, Button, Markdown } = el
   const thread = s.head.thread
-  const parked = councilParked(s)
+  const parked = councilParked(s, trioOf(list, s))
   const briefKey = `council-brief:${thread}`
   const showBrief = v.showBrief === briefKey
   return (
@@ -9013,7 +9345,7 @@ function CouncilDetail($: Engine, el: Elements, surface: string, columns: number
           </Box>
           {parked.map((p, i) => (
             <Box key={`council-parked-${thread}-${i}`} flexDirection="row" gap={1} paddingLeft={1}>
-              <Text color={p.by === 'claude' ? CLAUDE : CODEX}>◇</Text>
+              <Text color={p.by === 'claude' ? CLAUDE : p.by === 'gemini' ? GEMINI : CODEX}>◇</Text>
               <Box flexDirection="column" flexShrink={1}>
                 <Text wrap="wrap">{p.title}</Text>
                 {p.detail && (
@@ -9072,11 +9404,11 @@ export async function councilCard($: Engine, e: any, next: (e: any) => Promise<a
         <Text bold color={CLAUDE}>
           {Number.isFinite(Number(input.score)) ? `${scoreText(clampScore(input.score))}/10` : ''}
         </Text>
-        <Text dimColor>{revealed ? `· revealed: Codex ${scoreText(s.board[i]?.codex)}` : '· sealed until Codex is in'}</Text>
+        <Text dimColor>{revealed ? `· revealed: ${nameOf(s.head)} ${scoreText(s.board[i]?.codex)}` : `· sealed until ${nameOf(s.head)} is in`}</Text>
       </Box>
     )
   }
-  const c = list.find(x => x.toolUseId === e.props.tool_use_id)
+  const c = cardRound(list, e.props.tool_use_id)
   if (!c) {
     if (!e.props.isRunning) return next(e)
     return (
@@ -9212,7 +9544,7 @@ export async function stopConsult($: Engine, id: string) {
     await patch($, id, x => ({ ...x, status: 'stopped', error: 'Stopped', finishedAt: Date.now(), ...(active.has(id) ? { draining: true } : {}) }))
     await persist($)
   }
-  $.ui.toast(`Stopped Codex — ${cut(c.title, 50)}`)
+  $.ui.toast(`Stopped ${nameOf(c)} — ${cut(c.title, 50)}`)
   return true
 }
 
@@ -9223,7 +9555,7 @@ function mineCard(el: Elements, list: Consult[], thread: string, count: number) 
   return (
     <Box flexDirection="row" gap={1} flexWrap="wrap">
       {Speaker(el, 'claude', partnerOf(head), `my own review for ${thread} · ${plural(count, 'finding')}`)}
-      <Text dimColor>{head && head.status !== 'done' ? '· sealed until Codex is done too' : '· comparing notes'}</Text>
+      <Text dimColor>{head && head.status !== 'done' ? `· sealed until ${head.twin ? 'Codex and Gemini are' : `${nameOf(head)} is`} done too` : '· comparing notes'}</Text>
     </Box>
   )
 }
@@ -9232,7 +9564,7 @@ export async function consultCard($: Engine, e: any, next: (e: any) => Promise<a
   const el = $.ui.resolve(e) as unknown as Elements
   const { Box, Text, Button, Markdown } = el
   const list = await read($, consults)
-  const c = list.find(x => x.toolUseId === e.props.tool_use_id)
+  const c = cardRound(list, e.props.tool_use_id)
   if (!c) {
     const input = (e.props.input ?? {}) as { reply_to?: string; mine?: unknown[] }
     if (input.reply_to && Array.isArray(input.mine)) return mineCard(el, list, String(input.reply_to).toUpperCase().replace(/-\d+$/, ''), input.mine.length)
@@ -9354,7 +9686,7 @@ async function consultCardOf($: Engine, e: any, el: Elements, list: Consult[], c
       {running && RUNNING.has(running.status) && (
         <Box flexDirection="column" paddingLeft={1} marginTop={1}>
           {PlanList(el, running)}
-          {running.steps.length > 0 ? Activity(el, running, 7, at) : <Text dimColor>{running.note ?? 'Codex is getting oriented…'}</Text>}
+          {running.steps.length > 0 ? Activity(el, running, 7, at) : <Text dimColor>{running.note ?? `${nameOf(running)} is getting oriented…`}</Text>}
           {LiveDiff(el, running, e.viewport?.columns)}
           {LiveWork(el, running, e.viewport?.columns)}
           {ClashLine(el, running)}
@@ -9445,19 +9777,21 @@ async function consultCardOf($: Engine, e: any, el: Elements, list: Consult[], c
         </Box>
       )}
 
-      {latestCard && (
+      {latestCard && !o.second && (
         <Box paddingLeft={1} marginTop={1}>
           {MoveTag(el, moveOf(list, c.thread), 60)}
         </Box>
       )}
 
-      <Box flexDirection="row" gap={1} paddingLeft={1} marginTop={1} flexWrap="wrap" alignItems="center">
-        {running && <Button key={`stop-${c.id}`} label={`■ Stop ${nameOf(c)}`} onPress={() => void stopConsult($, running.id)} />}
-        {canRetry && <Button key={`retry-${c.id}`} variant="primary" label="↻ Retry" onPress={() => void askRetry($, c.id)} />}
-        {canRecheck && <Button key={`recheck-${c.id}`} label="Re-check the fixes" onPress={() => void askRecheck($, c.thread)} />}
-        <Button key={`open-${c.id}`} plain label="Open in the pane ›" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread, showActivity: '', showBrief: '' })} />
-        {isSettled && <Button key={`collapse-${c.id}`} plain dimColor label="Fold" onPress={() => void toggleIn($, 'expanded', cardKey)} />}
-      </Box>
+      {(running || canRetry || canRecheck || !o.second || (isSettled && !o.inPair)) && (
+        <Box flexDirection="row" gap={1} paddingLeft={1} marginTop={1} flexWrap="wrap" alignItems="center">
+          {running && <Button key={`stop-${c.id}`} label={`■ Stop ${nameOf(c)}`} onPress={() => void stopConsult($, running.id)} />}
+          {canRetry && <Button key={`retry-${c.id}`} variant="primary" label={o.inPair ? `↻ Retry ${nameOf(c)}` : '↻ Retry'} onPress={() => void askRetry($, c.id)} />}
+          {canRecheck && <Button key={`recheck-${c.id}`} label="Re-check the fixes" onPress={() => void askRecheck($, c.thread)} />}
+          {!o.second && <Button key={`open-${c.id}`} plain label="Open in the pane ›" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread, showActivity: '', showBrief: '' })} />}
+          {isSettled && !o.inPair && <Button key={`collapse-${c.id}`} plain dimColor label="Fold" onPress={() => void toggleIn($, 'expanded', cardKey)} />}
+        </Box>
+      )}
     </Box>
   )
 }
@@ -9474,7 +9808,7 @@ export async function triageCard($: Engine, e: any, next: (e: any) => Promise<an
   const agree = verdicts.filter(x => x.stance === 'agree').length
   return (
     <Box flexDirection="column">
-      {Speaker(el, 'claude', 'codex', verdicts.length ? `my take on ${thread} · agree with ${agree} of ${verdicts.length}` : `${thread}`)}
+      {Speaker(el, 'claude', partnerOf(threadOf(await read($, consults), thread)[0]), verdicts.length ? `my take on ${thread} · agree with ${agree} of ${verdicts.length}` : `${thread}`)}
       {verdicts.map((x, i) => {
         const stance = STANCE[(x.stance as keyof typeof STANCE) ?? 'unsure'] ?? STANCE.unsure
         const id = String(x.finding ?? '').toUpperCase()
@@ -9541,7 +9875,7 @@ export async function tellCard($: Engine, e: any, next: (e: any) => Promise<any>
   const state = answer ? (answer.state === 'answered' ? '✓ Codex has it' : 'on its way') : note ? STEER_STATE[note.state] : e.props.isRunning ? 'sending' : ''
   return (
     <Box flexDirection="column">
-      {Speaker(el, 'claude', 'codex', [answer ? 'answer to its question' : 'note while it works', c?.thread, state].filter(Boolean).join(' · '))}
+      {Speaker(el, 'claude', c ? partnerOf(c) : 'codex', [answer ? 'answer to its question' : 'note while it works', c?.thread, state].filter(Boolean).join(' · '))}
       {answer && (
         <Box paddingLeft={2}>
           <Text dimColor italic wrap="wrap">
@@ -9570,7 +9904,7 @@ export async function peekCard($: Engine, e: any, next: (e: any) => Promise<any>
   const state = !q ? (e.props.isRunning ? 'asking…' : '') : q.state === 'asking' ? 'asking…' : q.state === 'answered' ? 'answered' : 'no answer'
   return (
     <Box flexDirection="column">
-      {Speaker(el, 'claude', 'codex', ['side question while it works', c?.thread, state].filter(Boolean).join(' · '))}
+      {Speaker(el, 'claude', c ? partnerOf(c) : 'codex', ['side question while it works', c?.thread, state].filter(Boolean).join(' · '))}
       <Box paddingLeft={2}>
         <Text wrap="wrap">{question}</Text>
       </Box>
@@ -9649,7 +9983,7 @@ function MessageLine($: Engine, el: Elements, list: Consult[], text: string, n: 
   } else if (meta.kind === 'heard') {
     from = 'user'
     to = 'codex'
-    line = /answered Codex's question/.test(text) ? 'answered its question' : 'a note while it works'
+    line = /answered (Codex|Gemini)'s question/.test(text) ? 'answered its question' : 'a note while it works'
     quote = lastQuote
   } else if (meta.kind === 'plan') {
     line = `its plan, ${plural((c?.plan_items ?? []).length || text.split(/\n\d+\. /).length - 1, 'step')}, before it builds · Claude checks it`
@@ -9662,7 +9996,7 @@ function MessageLine($: Engine, el: Elements, list: Consult[], text: string, n: 
     if (c && WAITING.has(c.status)) extra = <Button key={`row${n}-stop`} label="■ Stop it" onPress={() => void stopConsult($, c.id)} />
   } else if (meta.kind === 'undo') {
     from = 'user'
-    line = "undid Codex's task: its changes are out of the files again"
+    line = voice(c, "undid Codex's task: its changes are out of the files again")
   } else if (meta.kind === 'pictures') {
     line = `${plural((text.match(/^- /gm) ?? []).length || 1, 'picture')} ready`
     extra = <Button key={`row${n}-pictures`} plain dimColor label="See them ›" onPress={() => void openPane($, { tab: 'images', thread: '', image: '', viewing: '' })} />
@@ -9675,7 +10009,7 @@ function MessageLine($: Engine, el: Elements, list: Consult[], text: string, n: 
   return (
     <Box key={`row${n}`} flexDirection="column">
       <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-        {Speaker(el, from, to)}
+        {Speaker(el, from === 'codex' ? partnerOf(c) : from, to === 'codex' ? partnerOf(c) : to)}
         {tag && (
           <Text bold color={familyColour(familyOf(head as Consult))}>
             {tag}
@@ -10321,7 +10655,7 @@ function bandVerdict(list: Consult[], c: Consult): BandResult {
     return {
       tag: 'Council',
       title: head.title,
-      stamp: passed ? 'Passed' : m?.revealed ? bothScores(m) : council.phase === 'ended' ? 'Ended' : 'Sealed',
+      stamp: passed ? 'Passed' : m?.revealed ? bothScores(m, partnerOf(head)) : council.phase === 'ended' ? 'Ended' : 'Sealed',
       kind: passed ? 'approve' : m?.revealed ? 'changes_needed' : 'answer',
       colour: passed ? GOOD : m?.revealed ? WARN : VIOLET,
       moment: passed ? 'spark' : undefined,
@@ -10433,9 +10767,16 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     const had = latest.get(c.thread)
     if (!had || c.round > had.round) latest.set(c.thread, c)
   }
+  const newsShown = new Set<string>()
   const news = [...latest.values()]
     .filter(c => ours(c) && (c.status === 'done' || c.status === 'failed') && (c.finishedAt ?? 0) > seenAt && !dismissed.includes(c.id))
     .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+    .filter(c => {
+      const shown = shownThread(list, c.thread)
+      if (newsShown.has(shown)) return false
+      newsShown.add(shown)
+      return true
+    })
   const finished = news[0]
   const finishedHead = finished ? (threadOf(list, finished.thread)[0] ?? finished) : undefined
   const waitingJoint = finished && finishedHead?.kind === 'joint' && finished.kind === 'joint' && finished.status === 'done' && !finishedHead.mine ? finishedHead : undefined
@@ -10475,7 +10816,10 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   const freshWork = finished?.kind === 'task' ? latestTask(list, finished.thread)?.task : undefined
   const freshOpen = finished ? allFindings(list, finished.thread).filter(x => x.f.state === 'open').length : 0
   // The minute too: ages and the idle pair change with time alone.
-  const drawnKey = JSON.stringify([talks, pictures, u, e.surface, e.props.bodyColumns, below ?? null, news, finishedHead?.agreed, lastFinished?.id, Boolean(mascot), there, jobParts, freshWork?.state, freshWork?.skip, freshOpen, host.cwd, needYou, p.bandSmall, await read($, minute), claudeSteps.length, claudeSteps.at(-1)?.at, claudeBusyWith])
+  // What the band shows, not whole rounds: their id, status, last change and step count say when it changed;
+  // Gemini's readiness and quota too (Gem on the stage, the ring).
+  const brief = (c: Consult) => [c.id, c.status, c.at, c.lastEventAt, c.steps.length, c.steps.at(-1)?.done, c.note, c.writing, c.asks?.map(x => x.state), c.permits?.map(x => x.state), c.steers?.map(x => x.state), c.asides?.map(x => x.state), c.stalled, c.draining, c.findings.map(f => f.state + (f.stance ?? '')).join(), c.score, c.seat?.score, c.task?.state, c.verdict, c.handoff, c.title, c.pinned]
+  const drawnKey = JSON.stringify([talks.map(brief), pictures, u, e.surface, e.props.bodyColumns, below ?? null, news.map(brief), finishedHead?.agreed, lastFinished?.id, Boolean(mascot), there, jobParts, freshWork?.state, freshWork?.skip, freshOpen, host.cwd, needYou, p.bandSmall, await read($, minute), claudeSteps.length, claudeSteps.at(-1)?.at, claudeBusyWith, gemReady, gemTop(gem)?.percent, gemTop(gem)?.name])
   const otherWork = elsewhere[0]
     ? elsewhere.length === 1
       ? `${tagOf(threadOf(list, elsewhere[0].thread)[0] ?? elsewhere[0])} · ${cut(elsewhere[0].title, 44)}, in ${chatName(book[elsewhere[0].chat as string], elsewhere[0].chat)}`
@@ -10576,7 +10920,11 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     const watch = (c: Consult) => (
       <Button key={`band-watch-${c.id}`} label="Details" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread })} />
     )
-    const stop = (c: Consult) => <Button key={`band-stop-${c.id}`} label="■ Stop" onPress={() => void stopConsult($, c.id)} />
+    const stop = (c: Consult) => {
+      // A pair's or council of three's strip is one piece of work: Stop ends every half that runs.
+      const runs = groupThreads(list, c.thread).flatMap(t => threadOf(list, t).filter(r => WAITING.has(r.status)))
+      return <Button key={`band-stop-${c.id}`} label="■ Stop" onPress={() => void Promise.all((runs.length ? runs : [c]).map(r => stopConsult($, r.id)))} />
+    }
     // A note for Codex mid-run (or the answer to its question): the pane opens on the field.
     const tell = (c: Consult) => (
       <Button key={`band-tell-${c.id}`} plain label={askWaiting(c) ? '✉ Answer…' : '✉ Message…'} onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread, tell: c.id })} />
@@ -10600,8 +10948,9 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       ]
     }
     const controls = (c: Consult) => [
-      <Box key={`band-controls-${c.id}`} flexDirection="column" alignItems="flex-end">
-        {!permitHere(c) && tell(c)}
+      <Box key={`band-controls-${c.id}`} flexDirection="column" alignItems="flex-end" gap={0}>
+        {/* Only what needs the person now: an answer Codex waits on. A note goes from Details, where there is room to write it. */}
+        {!permitHere(c) && askWaiting(c) && tell(c)}
         <Box flexDirection="row" gap={1}>
           {watch(c)}
           {stop(c)}
@@ -10724,7 +11073,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     if (!rows.length && finished && finishedCouncil) {
       const s = finishedCouncil
       const more = s.phase === 'limit' || s.phase === 'stalled'
-      const labels = [...(more ? ['2 more rounds'] : []), 'Details', '✕']
+      const labels = [...(more ? ['2 more rounds'] : []), 'Details', '✕', '▴']
       const room = Math.max(BAND_CONTROLS, Math.round(28 + labels.reduce((w, l) => w + l.length * 7.6 + 34, 0)))
       rows.push(
         strip(`band-council-${finished.id}`, councilAlt(s, list), () => councilBoardSvg(councilBoard(list, s, at, room), W), [
@@ -10789,7 +11138,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         />
       ))
       // Room for them on the strip: about a cell of text each, and the Button's own padding.
-      const controls = Math.max(BAND_CONTROLS, Math.round(28 + [...acts.map(a => a.label), '✕'].reduce((w, l) => w + l.length * 7.6 + 34, 0)))
+      const controls = Math.max(BAND_CONTROLS, Math.round(28 + [...acts.map(a => a.label), '✕', '▴'].reduce((w, l) => w + l.length * 7.6 + 34, 0)))
       rows.push(
         strip(`band-result-${fresh.id}`, `Codex finished: ${result.title}. ${result.stamp}. ${result.facts.join(', ')}`, () => duetResultSvg({ ...result, controls, severities: openSeverities(list, fresh), findings: findingBeads(list, fresh), ago: ago(fresh.finishedAt ?? Date.now()) }, W), [
           ...buttons,
@@ -10815,7 +11164,12 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
                   : 'answered'
           } · ${ago(lastFinished.finishedAt as number)}`
         : undefined
-      const used = top ? `${windowName(top.minutes)} ${top.percent < 10 ? top.percent.toFixed(1).replace(/\.0$/, '') : Math.round(top.percent)}% used` : ''
+      const codexUsed = top ? `Codex ${windowName(top.minutes)} ${top.percent < 10 ? top.percent.toFixed(1).replace(/\.0$/, '') : Math.round(top.percent)}% used` : ''
+      // With Gemini ready, the ring shows whichever partner is nearer its limit; its words name both.
+      const gTop = gemReady ? gemTop(gem) : undefined
+      const ringPercent = Math.max(top?.percent ?? 0, gTop?.percent ?? 0)
+      const used = [codexUsed, gTop ? `Gemini ${gTop.name} ${Math.round(gTop.percent)}% used` : ''].filter(Boolean).join(' · ')
+      const ringWho = gTop && (!top || gTop.percent > top.percent) ? { name: 'Gemini', colour: GEMINI, window: gTop.name } : top ? { name: 'Codex', colour: CODEX, window: windowName(top.minutes).toLowerCase() } : undefined
       rows.push(
         <Box key="band-idle" flexDirection="row" gap={1} alignItems="center" paddingLeft={1}>
           {/* The pair, small: idle, they toss a note now and then (a new scene every few minutes, so it plays again). */}
@@ -10840,7 +11194,12 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
           </Box>
           <Box key="band-idle-actions" flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
             {needs}
-            {top && <Svg source={gaugePicture(ringSvg(top.percent, 26), `band:${top.percent}`)} alt={used} width={26} height={26} />}
+            {(top || gTop) && <Svg source={gaugePicture(ringSvg(ringPercent, 26), `band:${ringPercent}`)} alt={used} width={26} height={26} />}
+            {ringWho && (
+              <Text dimColor>
+                <Text color={ringWho.colour}>{ringWho.name}</Text> {ringWho.window}
+              </Text>
+            )}
             <Button key="band-open" label="Open Claudex" onPress={() => void openPane($)} />
           </Box>
         </Box>,
@@ -10866,6 +11225,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
           </Text>
         )}
         {(gemReady || gemBusy > 0) && <Text dimColor={!gemBusy}>{gemBusy ? `working on ${plural(gemBusy, 'thing')}` : 'idle'}</Text>}
+        {gemReady && gemTop(gem) && (gemTop(gem)?.percent ?? 0) >= 50 && <Text dimColor={(gemTop(gem)?.percent ?? 0) < 75} color={(gemTop(gem)?.percent ?? 0) >= 90 ? BAD : (gemTop(gem)?.percent ?? 0) >= 75 ? WARN : undefined}>· {gemTop(gem)?.name} {Math.round(gemTop(gem)?.percent ?? 0)}%</Text>}
         {elsewhere.length > 0 && <Text dimColor>· {elsewhere.length} in other chats</Text>}
         {needs}
         {quota && <Text dimColor>· {quota} used</Text>}
@@ -10911,14 +11271,24 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
           {(() => {
             // Folded: a permission waiting is answered in the pane.
             const p = ours(c) ? permitWaiting(c) : undefined
+            const noteable = askWaiting(c) || (c.kind !== 'council' && c.kind !== 'joint')
             return p ? (
               <Button key={`band-permit-${c.id}`} plain label="🔒 Allow…" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread })} />
-            ) : (
+            ) : noteable ? (
               <Button key={`band-tell-${c.id}`} plain dimColor label={askWaiting(c) ? 'Answer' : 'Tell'} onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread, tell: c.id })} />
-            )
+            ) : null
           })()}
           <Button key={`band-watch-${c.id}`} plain dimColor label="Watch" onPress={() => void openPane($, { tab: c.kind === 'task' ? 'tasks' : 'talk', thread: c.thread })} />
-          <Button key={`band-stop-${c.id}`} plain dimColor label="Stop" onPress={() => void stopConsult($, c.id)} />
+          <Button
+            key={`band-stop-${c.id}`}
+            plain
+            dimColor
+            label="Stop"
+            onPress={() => {
+              const runs = groupThreads(list, c.thread).flatMap(t => threadOf(list, t).filter(r => WAITING.has(r.status)))
+              void Promise.all((runs.length ? runs : [c]).map(r => stopConsult($, r.id)))
+            }}
+          />
         </Box>,
       )
     }
@@ -11051,6 +11421,14 @@ function GeminiAbout(el: Elements, gem: GeminiInfo | null) {
   return <Text dimColor>{[gem.version ? `Antigravity ${gem.version}` : 'Antigravity', gem.plan ? `${gem.plan} plan` : '', gem.own ? 'no window needed' : 'through its open window'].filter(Boolean).join(' · ')}</Text>
 }
 
+/** Gemini's most-used quota window in Antigravity: its percent used and its name, or nothing before a reading. */
+function gemTop(gem: GeminiInfo | null): { percent: number; name: string } | undefined {
+  const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
+  const low = buckets.sort((x, y) => (x.left as number) - (y.left as number))[0]
+  if (!low) return undefined
+  return { percent: Math.max(0, Math.min(100, (1 - (low.left as number)) * 100)), name: low.id.includes('argon') ? 'Argon week' : low.window === '5h' ? '5-hour' : low.window === 'weekly' ? 'week' : low.window }
+}
+
 /** The most-used of Gemini's quotas in Antigravity, in a few words ("5-hour 40% used"), or nothing. */
 function gemLeft(gem: GeminiInfo | null) {
   const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
@@ -11149,7 +11527,7 @@ function Board(
   const pair = pictures ? scenePicture(el, pairSvg({ state, sprite, ground: true }), `pair:${state}:${pk.n}`, `Claude and Codex, ${PAIR_WORDS[state]}`, PAIR_SIZE.width) : null
   const status = asking ? (
     <Text color={CLAUDE} bold wrap="truncate-end">
-      ● Codex asks Claude: “{cut(asking.asks?.find(a => a.state === 'waiting' && !a.later)?.question ?? '', 60)}”
+      ● {nameOf(asking)} asks Claude: “{cut(asking.asks?.find(a => a.state === 'waiting' && !a.later)?.question ?? '', 60)}”
     </Text>
   ) : live ? (
     <Text color={CODEX} bold>
@@ -11213,6 +11591,7 @@ function Board(
       percent: Math.max(0, Math.min(100, (1 - (b.left as number)) * 100)),
       resets: b.resetsAt ? (b.resetsAt > nowSeconds ? `resets in ${span(b.resetsAt - nowSeconds)}` : 'reset since') : undefined,
     }))
+  const gemHigh = gem?.running && gem.signedIn ? gemWindows.filter(w => w.percent >= 90) : []
 
   const details = open ? (
     <Box key="board-details" flexDirection="column" gap={1}>
@@ -11461,14 +11840,24 @@ function Board(
   const claudeTurn = needYou.length ? undefined : threadsAll.find(t => moveOf(list, t).who === 'claude')
   const claudeHead = claudeTurn ? threadOf(list, claudeTurn)[0] : undefined
   const heroActor = permitting ? 'you' : asking ? 'claude' : leadRow ? 'codex' : painting.length ? 'codex' : needYou.length ? 'you' : claudeTurn ? 'claude' : 'idle'
+  // Work, not runs: a pair's or a council of three's two halves are one piece of work.
+  const pieces = [...new Set(runningHere.map(c => shownThread(list, c.thread)))]
+  const onePair = pieces.length === 1 && runningHere.length > 1
+  const pairHead = onePair ? threadOf(list, pieces[0] as string)[0] : undefined
   const heroTitle = permitting
-    ? 'Codex needs your OK'
+    ? `${nameOf(permitting)} needs your OK`
     : asking
-      ? 'Codex asks Claude'
+      ? `${nameOf(asking)} asks Claude`
       : leadRow
-        ? runningHere.length > 1
-          ? `${runningHere.every(c => partnerOf(c) === 'gemini') ? 'Gemini is' : runningHere.some(c => partnerOf(c) === 'gemini') ? 'Codex and Gemini are' : 'Codex is'} on ${plural(runningHere.length, 'thing')}`
-          : cut(voice(lead, leadRow.doing), 60)
+        ? onePair && pairHead
+          ? pairHead.kind === 'joint' && !pairHead.mine
+            ? 'All three are reviewing'
+            : pairHead.council
+              ? 'A council of three is scoring'
+              : `Codex and Gemini are ${pairHead.kind === 'task' ? 'building' : 'on it'}`
+          : pieces.length > 1
+            ? `${runningHere.every(c => partnerOf(c) === 'gemini') ? 'Gemini is' : runningHere.some(c => partnerOf(c) === 'gemini') ? 'Codex and Gemini are' : 'Codex is'} on ${plural(pieces.length, 'thing')}`
+            : cut(voice(lead, leadRow.doing), 60)
         : painting.length
           ? painting.length > 1
             ? `Codex is painting ${painting.length} pictures`
@@ -11505,7 +11894,12 @@ function Board(
       running: liveHere,
       needYou: needYou.length,
       elsewhere: liveThere,
-      usage: top ? { percent: top.percent, window: windowName(top.minutes) } : undefined,
+      // The partner nearer its limit, named: Codex's tightest window, or Gemini's when that one is fuller.
+      usage: (() => {
+        const g = gem?.running && gem.signedIn ? gemTop(gem) : undefined
+        if (g && (!top || g.percent > top.percent)) return { percent: g.percent, window: `Gemini ${g.name}` }
+        return top ? { percent: top.percent, window: `${g ? 'Codex ' : ''}${windowName(top.minutes)}` } : undefined
+      })(),
       codexSprite: sprite,
       claudeMood: heroActor === 'claude' ? 'think' : heroActor === 'codex' ? 'watch' : dozing ? 'sleep' : won ? 'happy' : 'idle',
       beads: heroActor === 'you' && !permitting ? needYou.slice(0, 6).map(() => ({ kind: 'finding', label: '!', severity: 'medium' }) as Bead) : lead && !asking ? beadsOf(lead) : undefined,
@@ -11530,7 +11924,7 @@ function Board(
   const hero = pictures
     ? (
         <Box position="relative" alignSelf="flex-start">
-          {scenePicture(el, heroSvg, `pane-hero:${heroActor}:${heroTitle}:${pk.who}:${pk.n}`, `Claudex, ${project}: ${heroTitle}. ${heroStory}${top ? `. ${windowName(top.minutes)} Codex usage: ${percent(top.percent)}%` : ''}`, W)}
+          {scenePicture(el, heroSvg, `pane-hero:${heroActor}:${heroTitle}:${pk.who}:${pk.n}`, `Claudex, ${project}: ${heroTitle}. ${heroStory}${top ? `. ${windowName(top.minutes)} Codex usage: ${percent(top.percent)}%` : ''}${gemReady && gemTop(gem) ? `. Gemini ${gemTop(gem)?.name} usage: ${percent(gemTop(gem)?.percent ?? 0)}%` : ''}`, W)}
         </Box>
       )
     : (
@@ -11558,9 +11952,9 @@ function Board(
         {!pictures && usageMark}
         <Button key="board-more" plain dimColor label={open ? 'Usage & settings ▴' : 'Usage & settings ▾'} onPress={toggle} />
       </Box>
-      {high.length > 0 && (
+      {(high.length > 0 || gemHigh.length > 0) && (
         <Text color={BAD} wrap="wrap">
-          ⚠ {high.map(w => `${windowName(w.minutes)} usage is at ${Math.round(w.percent)}%`).join(', ')}. Claude asks you before starting anything more.
+          ⚠ {[...high.map(w => `Codex's ${windowName(w.minutes).toLowerCase()} usage is at ${Math.round(w.percent)}%`), ...gemHigh.map(w => `Gemini's ${w.name.toLowerCase()} usage is at ${Math.round(w.percent)}%`)].join(', ')}. Claude asks you before starting anything more{high.length && gemHigh.length ? '' : high.length ? ' with Codex' : ' with Gemini'}.
         </Text>
       )}
       {details}
@@ -11778,48 +12172,71 @@ function chipKind(c: Consult): ChipKind {
 /** Deleted conversations, kept for Undo while this session lasts. */
 const trash = new Map<string, Consult[]>()
 
+/** Who a conversation is with, in words: Codex, Gemini, or "Codex and Gemini" for a pair. */
+function whoOf(list: Consult[], head: Consult) {
+  return groupThreads(list, head.thread).length > 1 ? 'Codex and Gemini' : nameOf(head)
+}
+
+/** A thread and the other half of its pair or council of three, if it has one: what the pane acts on together. */
+export function groupThreads(list: Consult[], thread: string) {
+  const twin = threadOf(list, thread)[0]?.twin
+  return twin && threadOf(list, twin).length ? [thread, twin] : [thread]
+}
+
 export async function deleteThread($: Engine, thread: string) {
   const list = await all($)
-  let rounds = threadOf(list, thread)
-  const head = rounds[0]
+  const head = threadOf(list, thread)[0]
   if (!head) return
-  if (rounds.some(c => WAITING.has(c.status))) {
-    $.ui.toast('Stop Codex on it first')
+  // A pair's (or council of three's) two halves go together: else the other comes back alone.
+  const group = groupThreads(list, thread)
+  if (group.some(t => threadOf(list, t).some(c => WAITING.has(c.status)))) {
+    $.ui.toast(`Stop ${group.length > 1 ? 'both partners' : nameOf(head)} on it first`)
     return
   }
-  // A task's worktree goes with it; its patch file stays, so after Undo it can still be applied.
-  const work = latestTask(list, thread)?.task
-  if (work && !work.gone && work.state !== 'applied' && work.state !== 'discarded') {
-    await removeWorktree($, work.worktree)
-    rounds = rounds.map(c => (c.task ? { ...c, task: { ...c.task, gone: true } } : c))
+  for (const t of group) {
+    let rounds = threadOf(list, t)
+    // A task's worktree goes with it; its patch file stays, so after Undo it can still be applied.
+    const work = latestTask(list, t)?.task
+    if (work && !work.gone && work.state !== 'applied' && work.state !== 'discarded') {
+      await removeWorktree($, work.worktree)
+      rounds = rounds.map(c => (c.task ? { ...c, task: { ...c.task, gone: true } } : c))
+    }
+    trash.set(t, rounds)
+    forgetThread(t, true)
   }
-  trash.set(thread, rounds)
-  forgetThread(thread, true)
-  await writeConsults($, current => current.filter(c => c.thread !== thread))
+  await writeConsults($, current => current.filter(c => !group.includes(c.thread)))
   await persist($)
-  await update($, view, v => ({ ...v, undo: JSON.stringify({ thread, title: head.title }), thread: v.thread === thread ? '' : v.thread, renaming: '', rowMenu: '' }))
+  await update($, view, v => ({ ...v, undo: JSON.stringify({ thread, title: head.title, also: group.slice(1) }), thread: group.includes(v.thread) ? '' : v.thread, renaming: '', rowMenu: '' }))
 }
 
 export async function undoDelete($: Engine) {
   const v = await read($, view)
-  let thread = ''
+  let threads: string[] = []
   try {
-    thread = (JSON.parse(v.undo || '{}') as { thread?: string }).thread ?? ''
+    const u = JSON.parse(v.undo || '{}') as { thread?: string; also?: string[] }
+    threads = [u.thread ?? '', ...(u.also ?? [])].filter(Boolean)
   } catch {}
-  const rounds = trash.get(thread)
-  if (rounds) {
-    forgetThread(thread, false)
+  const rounds = threads.flatMap(t => trash.get(t) ?? [])
+  if (rounds.length) {
+    for (const t of threads) {
+      forgetThread(t, false)
+      trash.delete(t)
+    }
     await writeConsults($, current => [...rounds, ...current].sort((a, b) => b.createdAt - a.createdAt))
-    trash.delete(thread)
     await persist($)
   }
   await setView($, { undo: '' })
 }
 
 export async function togglePin($: Engine, thread: string) {
-  const head = threadOf(await all($), thread)[0]
+  const list = await all($)
+  const head = threadOf(list, thread)[0]
   if (!head) return
-  await patch($, head.id, c => ({ ...c, pinned: !c.pinned }))
+  const pinned = !head.pinned
+  for (const t of groupThreads(list, thread)) {
+    const h = threadOf(list, t)[0]
+    if (h) await patch($, h.id, c => ({ ...c, pinned }))
+  }
   await persist($)
   await setView($, { rowMenu: '' })
 }
@@ -11827,7 +12244,8 @@ export async function togglePin($: Engine, thread: string) {
 export async function renameThread($: Engine, thread: string, title: string) {
   const name = cut(title.trim(), 80)
   if (name) {
-    await writeConsults($, current => current.map(c => (c.thread === thread ? { ...c, title: name } : c)))
+    const group = groupThreads(await all($), thread)
+    await writeConsults($, current => current.map(c => (group.includes(c.thread) ? { ...c, title: name } : c)))
     await persist($)
   }
   await setView($, { renaming: '' })
@@ -11877,10 +12295,11 @@ function ThreadRows($: Engine, el: Elements, surface: string, list: Consult[], t
     const thread = threadOf(list, t)
     const head = thread[0] as Consult
     const last = thread[thread.length - 1] as Consult
-    const findings = [...thread.flatMap(c => c.findings), ...(head.mine ?? [])]
+    const twin = otherHalf(list, t)
+    const findings = [...thread.flatMap(c => c.findings), ...twin.flatMap(c => c.findings), ...(head.mine ?? [])]
     const open = findings.filter(f => f.state === 'open').length
     const high = findings.filter(f => f.state === 'open' && f.severity === 'high').length
-    const live = WAITING.has(last.status)
+    const live = WAITING.has(last.status) || twin.some(c => WAITING.has(c.status))
     // A task's current version is its latest round.
     const current = head.kind === 'task' ? (latestTask(list, t) ?? head) : last
     const work = current.task
@@ -11989,7 +12408,9 @@ function needsOf(list: Consult[], t: string) {
   const head = rounds[0] as Consult
   const last = rounds[rounds.length - 1] as Consult
   const work = latestTask(list, t)?.task
-  const running = rounds.some(c => WAITING.has(c.status))
+  // A pair's Gemini half is part of its row: its run, its failure and its findings count here.
+  const twin = otherHalf(list, t)
+  const running = rounds.some(c => WAITING.has(c.status)) || twin.some(c => WAITING.has(c.status))
   return {
     running,
     claude:
@@ -11999,8 +12420,8 @@ function needsOf(list: Consult[], t: string) {
         councilState(list, t)?.phase === 'seat' ||
         councilState(list, t)?.phase === 'fixing' ||
         (head.kind === 'joint' && head.status === 'done' && !head.mine)),
-    failed: last.status === 'failed' || rounds.some(c => c.stalled),
-    findings: allFindings(list, t).some(x => x.f.state === 'open'),
+    failed: last.status === 'failed' || twin.slice(-1)[0]?.status === 'failed' || rounds.some(c => c.stalled) || twin.some(c => c.stalled),
+    findings: groupFindings(list, t).some(x => x.f.state === 'open'),
     you: moveOf(list, t).who === 'you',
   }
 }
@@ -12016,7 +12437,7 @@ function threadText(list: Consult[], t: string) {
     head.title,
     head.job?.title,
     projectOf(head),
-    ...rounds.flatMap(c => [c.request, c.summary, ...c.files, ...(c.task?.files ?? []).map(f => f.path), ...c.findings.flatMap(f => [f.id, f.title, f.file ?? ''])]),
+    ...[...rounds, ...otherHalf(list, t)].flatMap(c => [c.request, c.summary, ...c.files, ...(c.task?.files ?? []).map(f => f.path), ...c.findings.flatMap(f => [f.id, f.title, f.file ?? ''])]),
     ...(head.mine ?? []).map(f => f.title),
   ]
     .filter(Boolean)
@@ -12279,9 +12700,9 @@ async function userStart($: Engine, kind: 'question' | 'review' | 'task', text: 
     loop: extra.loop,
   }
   const { consult, prompt } = await startFirst($, start)
-  launch($, consult.id, prompt)
-  // Both: the same request to the other partner, side by side.
+  // Both: the same request to the other partner, side by side, linked before either runs.
   if (who[1]) await twinOf($, consult, start, who[1])
+  launch($, consult.id, prompt)
   await setView($, { tab: kind === 'task' ? 'tasks' : 'talk', thread: consult.thread, showActivity: '', showBrief: '', start: '', draft: '' })
 }
 
@@ -12624,7 +13045,7 @@ async function chooseStart($: Engine, choice: StartChoice) {
     if (!found.text.trim()) pending.empty = 'No plan found yet: write one first, or use "Review a plan or brief".'
     else pending.what = found.file ? `${fileName(found.file)} · ${planTitle(found.text, 'plan')}` : `Claude's last long message · ${planTitle(found.text, 'plan')}`
   }
-  const warn = await usageWarning($)
+  const warn = await quotaWarning($)
   if (warn) pending.warnings.push(`${warn}.`)
   await setView($, { start: JSON.stringify(pending), draft: '' })
 }
@@ -12700,7 +13121,7 @@ const FACT_CHOICES = new Set<StartChoice>(['changes', 'session', 'branch', 'plan
 // starts that carry on from something (a reply, a re-check, a retry, a picture).
 
 async function askFirst($: Engine, pending: Pending) {
-  const warn = await usageWarning($)
+  const warn = await quotaWarning($)
   if (warn) pending.warnings.push(`${warn}.`)
   await openPane($, { start: JSON.stringify(pending), draft: '' })
 }
@@ -13115,30 +13536,35 @@ function Outcome($: Engine, el: Elements, surface: string, list: Consult[], thre
     stanced.length ? `Claude agreed with ${stanced.filter(f => f.stance === 'agree').length} of ${stanced.length}` : '',
     rounds.length > 1 ? plural(rounds.length, 'round') : '',
   ].filter(Boolean)
+  const agreedJoint = joint && Boolean(head.agreed)
   return (
     <Box key={`outcome-${thread}`} flexDirection="column" gap={1}>
-      <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-        {Chip(el, surface, result.kind, 18)}
-        <Text bold color={result.colour}>
-          {result.stamp}
-        </Text>
-        <Text dimColor>{facts.join(' · ')}</Text>
-      </Box>
+      {!agreedJoint && (
+        <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+          {Chip(el, surface, result.kind, 18)}
+          <Text bold color={result.colour}>
+            {result.stamp}
+          </Text>
+          <Text dimColor>{facts.join(' · ')}</Text>
+        </Box>
+      )}
       {/* A joint review's agreed solution is drawn in full just above: not twice. */}
       {result.summary && !(joint && head.agreed) && <Text wrap="wrap">{result.summary}</Text>}
       <Box flexDirection="row" gap={1} flexWrap="wrap">
-        {!busy && found.some(f => f.state === 'open') && (
+        {!busy && (found.some(f => f.state === 'open') || (agreedJoint && (head.mine ?? []).some(f => f.state === 'open'))) && (
           <Button
             key="handle"
             variant="primary"
             autoFocus
-            label={head.kind === 'plan' ? 'Have Claude revise the plan' : 'Have Claude handle it'}
+            label={head.kind === 'plan' ? 'Have Claude revise the plan' : joint && head.agreed ? 'Have Claude build the agreed solution' : 'Have Claude handle it'}
             onPress={() =>
               void askClaude(
                 $,
                 head.kind === 'plan'
-                  ? `Codex reviewed the plan${head.planFile ? ` at ${head.planFile}` : ''} in conversation ${head.thread}. Check each of its findings, record your view with ${TRIAGE}, debate what matters once if you disagree, then revise the plan and tell me what changed.`
-                  : `Go through Codex's conversation ${head.thread}: check each open finding against the code, fix the ones you agree with, and record your view with ${TRIAGE}. If you disagree with one that matters, send it back to Codex once.`,
+                  ? `${whoOf(list, head)} reviewed the plan${head.planFile ? ` at ${head.planFile}` : ''} in conversation ${head.thread}. Check each of its findings, record your view with ${TRIAGE}, debate what matters once if you disagree, then revise the plan and tell me what changed.`
+                  : joint && head.agreed
+                    ? `Build the solution agreed in joint review ${head.thread}:\n\n${head.agreed}\n\nRun the checks, then mark each finding it resolves fixed with ${TRIAGE} (consult "${head.thread}") and tell me what changed.`
+                    : `Go through ${whoOf(list, head)}'s conversation ${head.thread}: check each open finding against the code, fix the ones you agree with, and record your view with ${TRIAGE}. If you disagree with one that matters, send it back once.`,
               )
             }
           />
@@ -13148,7 +13574,7 @@ function Outcome($: Engine, el: Elements, surface: string, list: Consult[], thre
         )}
         {!busy && againOf(head) && <Button key="review-again" label="↻ Review again" onPress={() => void chooseStart($, againOf(head) as StartChoice)} />}
         <Button key="copy-report" label="Copy as Markdown" onPress={(press: UiPressArgument) => void copyText($, threadMarkdown(list, thread), press.surface, 'report')} />
-        <Button key="share" label="Share with Claude" onPress={() => void askClaude($, `Here is what Codex said in conversation ${head.thread}:\n\n${resultText(last, list)}`)} />
+        <Button key="share" label="Share with Claude" onPress={() => void askClaude($, `Here is what ${nameOf(last)} said in conversation ${head.thread}:\n\n${resultText(last, list)}`)} />
       </Box>
     </Box>
   )
@@ -13161,7 +13587,7 @@ export function threadMarkdown(list: Consult[], thread: string) {
   const last = rounds[rounds.length - 1] as Consult
   const lines = [`# ${head.title}`, '']
   const scope = head.scope ? ` · ${head.scope}${head.diffstat ? ` (${head.diffstat})` : ''}` : ''
-  lines.push(`${KIND_LABEL[head.kind]} ${head.thread} · Codex ${codexName(last.model)}, ${last.effort} reasoning${scope} · ${plural(rounds.length, 'round')}`)
+  lines.push(`${KIND_LABEL[head.kind]} ${head.thread} · ${modelLabel(last)}, ${last.effort} reasoning${scope} · ${plural(rounds.length, 'round')}`)
   const current = head.kind === 'task' ? latestTask(list, thread) : undefined
   if (current?.task) {
     const work = current.task
@@ -13223,13 +13649,24 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       const c = pairHere[i] as Consult
       const rs = threadOf(list, c.thread)
       const last = rs[rs.length - 1] as Consult
-      const state = rs.some(r => WAITING.has(r.status)) ? 'working' : last.status === 'failed' ? 'failed' : last.status === 'done' ? `${threadFindings(list, c.thread).filter(f => f.state === 'open').length} open` : last.status
+      const openHere = threadFindings(list, c.thread).filter(f => f.state === 'open').length
+      const state = rs.some(r => WAITING.has(r.status))
+        ? 'working'
+        : last.status === 'failed'
+          ? 'failed'
+          : last.status === 'done'
+            ? openHere
+              ? `${openHere} open`
+              : last.verdict
+                ? VERDICT_LABEL[last.verdict].toLowerCase()
+                : 'answered'
+            : last.status
       return (
         <Button
           key={`pair-side-${i ? 'gemini' : 'codex'}`}
           {...(side === i ? { variant: 'primary' as const } : { plain: true as const })}
           label={`${PARTNER_NAME[i ? 'gemini' : 'codex']}'s side · ${state}`}
-          onPress={() => void setView($, { side: i ? 'gemini' : 'codex', showActivity: '', showBrief: '' })}
+          onPress={() => void setView($, { side: i ? 'gemini' : 'codex', thread: pairHere[0].thread, showActivity: '', showBrief: '' })}
         />
       )
     }
@@ -13237,7 +13674,9 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Button key="back" plain dimColor autoFocus label={t.tag === 'Task' ? '‹ Tasks' : '‹ Conversations'} onPress={() => void setView($, { thread: '', tell: '', side: undefined })} />
-          <Text dimColor>Asked of both · {pairHere[0].thread} and {pairHere[1].thread}</Text>
+          <Text dimColor>
+            {t.who === 'Claude, Codex and Gemini' ? 'Claude, Codex and Gemini' : 'Asked of both'} · {pairHere[0].thread} and {pairHere[1].thread}
+          </Text>
         </Box>
         <Text bold wrap="wrap">
           {t.title}
@@ -13247,7 +13686,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
           {tab(0)}
           {tab(1)}
         </Box>
-        {ConversationDetail($, el, surface, columns, list, open.thread, v, at, side ? undefined : shots, true)}
+        {ConversationDetail($, el, surface, columns, list, open.thread, v, at, shots, true)}
       </Box>
     )
   }
@@ -13269,13 +13708,13 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
     <Box flexDirection="column" gap={1}>
       {half ? (
         <Text dimColor>
-          {nameOf(head)} · {head.thread} · {codexName(last.model)} · {last.effort}
+          {modelLabel(last)} · {last.effort} · {head.thread}
         </Text>
       ) : (
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Button key="back" plain dimColor {...(telling || handleable ? {} : { autoFocus: true as const })} label={isTask ? '‹ Tasks' : '‹ Conversations'} onPress={() => void setView($, { thread: '', tell: '' })} />
           <Text dimColor>
-            {head.thread} · {codexName(last.model)} · {last.effort}
+            {head.thread} · {modelLabel(last)} · {last.effort}
           </Text>
         </Box>
       )}
@@ -13288,7 +13727,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       {Timeline(el, list, thread, 5, surface === 'terminal' ? undefined : Math.max(280, Math.floor((columns ?? 46) * PX_PER_CELL)))}
       {loop && (
         <Text dimColor wrap="wrap">
-          {tagOf(head)} · {loop.loop.builder === 'codex' ? 'Codex builds, Claude reviews' : 'Claude builds, Codex reviews'} · {loopWords(loop)}
+          {tagOf(head)} · {voice(head, loop.loop.builder === 'codex' ? 'Codex builds, Claude reviews' : 'Claude builds, Codex reviews')} · {loopWords(loop)}
         </Text>
       )}
       {head.job && (
@@ -13305,11 +13744,11 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       )}
       {running && (
         <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-          <Text color={running.stalled ? WARN : CODEX}>● {running.stalled ? "Codex isn't answering" : running.checkIn?.alive ? 'Codex is still thinking (checked in)' : STATUS_TEXT[running.status]}</Text>
+          <Text color={running.stalled ? WARN : colourOf(running)}>● {running.stalled ? `${nameOf(running)} isn't answering` : running.checkIn?.alive ? `${nameOf(running)} is still thinking (checked in)` : voice(running, STATUS_TEXT[running.status])}</Text>
           <Button key="detail-stop" label={`■ Stop ${nameOf(running)}`} onPress={() => void stopConsult($, running.id)} />
         </Box>
       )}
-      {StageView(el, surface, threadStage(list, last, at), columns, `Claude and Codex: ${STATUS_TEXT[last.status]}`, 1.5, `pane:${thread}:${last.id}`)}
+      {StageView(el, surface, threadStage(list, last, at), columns, `Claude and ${nameOf(last)}: ${STATUS_TEXT[last.status]}`, 1.5, `pane:${thread}:${last.id}`)}
       {joint && JointView($, el, list, thread, true, v)}
       {Outcome($, el, surface, list, thread)}
       {shots as any}
@@ -13330,7 +13769,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
               Speaker(
                 el,
                 asker,
-                'codex',
+                partnerOf(c),
                 `${c.kind === 'task' && c.round > 1 ? `Sent back with notes, round ${c.round}` : `${KIND_LABEL[c.kind]}${c.round > 1 ? `, round ${c.round}` : ''}`}${c.lens ? ` · ${LENSES[c.lens].label} lens` : ''} · ${ago(c.createdAt)}`,
               ),
               c.scope && c.round === 1 && (
@@ -13339,7 +13778,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                   {c.diffstat ? ` · ${c.diffstat}` : ''}
                 </Text>
               ),
-              c.kind === 'compare' ? <Text dimColor>Codex reads Claude's {plural(head.mine?.length ?? 0, 'finding')} and compares them with its own.</Text> : Markdown ? <Markdown text={cut(c.request, 9000)} /> : <Text wrap="wrap">{c.request}</Text>,
+              c.kind === 'compare' ? <Text dimColor>{nameOf(c)} reads Claude's {plural(head.mine?.length ?? 0, 'finding')} and compares them with its own.</Text> : Markdown ? <Markdown text={cut(c.request, 9000)} /> : <Text wrap="wrap">{c.request}</Text>,
               (c.images?.length ?? 0) > 0 && <Text dimColor>With {plural(c.images?.length ?? 0, 'picture')}: {(c.images ?? []).map(fileName).join(', ')}</Text>,
               (c.context || c.plan || c.evidence) && (
                 <Button
@@ -13431,7 +13870,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
                             onPress={() =>
                               void askClaude(
                                 $,
-                                `Fix Codex's finding ${f.id} from conversation ${c.thread} (${f.title}${f.file ? `, ${where(f)}` : ''}). ${f.detail}${f.suggestion ? ` Codex suggests: ${f.suggestion}` : ''} Check it against the code first; if you disagree, say why. Record the outcome with ${TRIAGE}.`,
+                                `Fix ${nameOf(c)}'s finding ${f.id} from conversation ${c.thread} (${f.title}${f.file ? `, ${where(f)}` : ''}). ${f.detail}${f.suggestion ? ` ${nameOf(c)} suggests: ${f.suggestion}` : ''} Check it against the code first; if you disagree, say why. Record the outcome with ${TRIAGE}.`,
                               )
                             }
                           />
@@ -13485,8 +13924,8 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
             <Box flexDirection="column" width="100%">
               <Input
                 key={`ask-${head.thread}`}
-                placeholder="Reply to Codex in this conversation…"
-                submitLabel="send to Codex"
+                placeholder={`Reply to ${nameOf(head)} in this conversation…`}
+                submitLabel={`send to ${nameOf(head)}`}
                 onSubmit={(value: string) => {
                   if (value.trim()) void askReply($, head.thread, value)
                 }}
@@ -13824,8 +14263,8 @@ async function copyText($: Engine, text: string, surface: UiPressArgument['surfa
 let paneDrawn: { key: string; tree: any; scenes: Scene[] } | undefined
 
 export async function pane($: Engine, e: any) {
-  const shown = await Promise.all([read($, consults), read($, images), read($, view), read($, prefs), read($, usage), read($, worktrees), read($, chats), read($, poke), read($, minute)])
-  const key = JSON.stringify([shown, e.surface, e.props.bodyColumns, host.claudeModel])
+  const shown = await Promise.all([read($, consults), read($, images), read($, view), read($, prefs), read($, usage), read($, worktrees), read($, chats), read($, poke), read($, minute), read($, gemini), read($, info)])
+  const key = JSON.stringify([shown, e.surface, e.props.bodyColumns, host.claudeModel, host.cwd])
   if (paneDrawn?.key === key) {
     refreshScenes(paneDrawn.scenes)
     return paneDrawn.tree
@@ -13864,9 +14303,9 @@ async function drawPane($: Engine, e: any) {
   const mixed = Boolean(thisChat()) && [...talkThreads, ...taskThreads].some(t => !fromHere(t))
   const scoped = (threads: string[]) => (mixed && v.scope !== 'all' ? threads.filter(fromHere) : threads)
   const scopePills = (threads: string[]) => ScopePills($, el, v, threads.length, threads.filter(fromHere).length, mixed)
-  const openFindings = talkThreads.reduce((n, t) => n + allFindings(list, t).filter(x => x.f.state === 'open').length, 0)
+  const openFindings = talkThreads.reduce((n, t) => n + groupFindings(list, t).filter(x => x.f.state === 'open').length, 0)
   const counts = { talk: talkThreads.length, tasks: taskThreads.length, findings: openFindings, images: pics.length }
-  const highOpen = talkThreads.reduce((n, t) => n + allFindings(list, t).filter(x => x.f.state === 'open' && x.f.severity === 'high').length, 0)
+  const highOpen = talkThreads.reduce((n, t) => n + groupFindings(list, t).filter(x => x.f.state === 'open' && x.f.severity === 'high').length, 0)
   const runningOf = (threads: string[]) => threads.filter(t => threadOf(list, t).some(c => WAITING.has(c.status)))
   const runningTalk = runningOf(talkThreads)
   const restTalk = talkThreads.filter(t => !runningTalk.includes(t))
@@ -13882,8 +14321,12 @@ async function drawPane($: Engine, e: any) {
   if (!pending && v.thread && v.tab !== 'images' && threadOf(list, v.thread).length) {
     const open = shownThread(list, v.thread)
     const council = councilState(list, open)
-    const shots = council ? await councilShotRows($, el, e.surface, council) : await ShotsRow($, el, e.surface, threadOf(list, open)[0])
-    return ConversationDetail($, el, e.surface, columns, list, open, v, at, shots)
+    // Opened on Gemini's half (a finding, a card, a note): the pair's page, on Gemini's side.
+    const onSide = open !== v.thread ? { ...v, side: 'gemini' as const } : v
+    const twinHead = threadOf(list, open)[0]?.twin ? threadOf(list, threadOf(list, open)[0]?.twin as string)[0] : undefined
+    const shotsOf = !council && twinHead && onSide.side === 'gemini' ? twinHead : threadOf(list, open)[0]
+    const shots = council ? await councilShotRows($, el, e.surface, council, trioOf(list, council)) : await ShotsRow($, el, e.surface, shotsOf)
+    return ConversationDetail($, el, e.surface, columns, list, open, onSide, at, shots)
   }
   if (!pending && v.tab === 'images' && (v.image || v.viewing)) {
     return PicturesTab($, el, e.surface, columns, pics, v, at, p)
@@ -13932,8 +14375,8 @@ async function drawPane($: Engine, e: any) {
   }
 
   // The tabs count what the lists show: this chat's, unless all chats are picked.
-  const shownFindings = scoped(talkThreads).reduce((n, t) => n + allFindings(list, t).filter(x => x.f.state === 'open').length, 0)
-  const shownHigh = scoped(talkThreads).reduce((n, t) => n + allFindings(list, t).filter(x => x.f.state === 'open' && x.f.severity === 'high').length, 0)
+  const shownFindings = scoped(talkThreads).reduce((n, t) => n + groupFindings(list, t).filter(x => x.f.state === 'open').length, 0)
+  const shownHigh = scoped(talkThreads).reduce((n, t) => n + groupFindings(list, t).filter(x => x.f.state === 'open' && x.f.severity === 'high').length, 0)
   // As the gallery itself scopes them: by the pictures' own chats.
   const picsMixed = Boolean(thisChat()) && pics.some(it => it.chat !== thisChat())
   const shownPictures = picsMixed && v.scope !== 'all' ? pics.filter(it => it.chat === thisChat()).length : pics.length
@@ -14076,8 +14519,9 @@ async function userPlanReview($: Engine, source: string) {
     planFile: file,
   }
   const { consult, prompt } = await startFirst($, start)
-  launch($, consult.id, prompt)
+  // Both halves linked before either runs: a pair is one from its first step.
   if (who[1]) await twinOf($, consult, start, who[1])
+  launch($, consult.id, prompt)
   await setView($, { tab: 'talk', thread: consult.thread, showActivity: '', showBrief: '' })
 }
 
@@ -14093,6 +14537,14 @@ async function guard($: Engine, goAhead: boolean, partners: Partner[] = ['codex'
   }
   const warn = goAhead ? undefined : partners.includes('codex') ? ((await usageWarning($)) ?? (partners.includes('gemini') ? await geminiWarning($) : undefined)) : await geminiWarning($)
   return warn ? `${warn}. Tell the user and ask whether to go ahead; if they say yes, call again with go_ahead: true.` : undefined
+}
+
+/** The pane's warning before a start: Codex's quota, and Gemini's when Gemini is in the pick. */
+async function quotaWarning($: Engine) {
+  const pick = pickOf(await read($, prefs))
+  const codex = pick !== 'gemini' ? await usageWarning($) : undefined
+  const gem = pick !== 'codex' ? await geminiWarning($) : undefined
+  return [codex, gem].filter(Boolean).join('; ') || undefined
 }
 
 /** A warning when Gemini's quota in Antigravity (its Gemini models' 5-hour or weekly limit) is 90% used or more. */
@@ -14122,7 +14574,7 @@ const PARTNERS_WORDS =
   'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app: installed and signed in once, no window needed). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
 const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for build loops or jobs). Default: the user's default partner."
 const MODEL_PARAM =
-  "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."
+  "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-neon, gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."
 
 /** Who a tool call wants: the partner it names, else the one its model belongs to, else the person's default. */
 function wantedPartner(asked: unknown, model: unknown, p: Prefs): Partner | 'both' {
@@ -14139,7 +14591,7 @@ function modelFor(p: Prefs, partner: Partner, model?: string, effort?: string) {
 }
 
 /** The keys of the pane's Inputs and Selects. */
-const FIELD_KEYS = /^(new-picture|edit-input|tweak-input|ask-input|ask-[A-Z0-9]{4}$|confirm-input-|confirm-lens|confirm-council-|pref-|pick-|rename-[A-Z0-9]{4}$|revise-[A-Z0-9]{4}(-\d+)?$|tell-[A-Z0-9]{4}(-\d+)?(-[\w.-]+)?$)/
+const FIELD_KEYS = /^(new-picture|edit-input|tweak-input|ask-input|ask-[A-Z0-9]{4}$|confirm-input-|confirm-lens|confirm-council-|confirm-who$|confirm-model-|confirm-effort|search$|ticket-answer-|tell-claude-|pref-|pick-|rename-[A-Z0-9]{4}$|revise-[A-Z0-9]{4}(-\d+)?$|tell-[A-Z0-9]{4}(-\d+)?(-[\w.-]+)?$)/
 
 function hidden($: Engine, e: any) {
   const { Box } = $.ui.resolve(e) as unknown as { Box: (p: any) => any }
@@ -14236,6 +14688,13 @@ export const register: Register = (on, options) => {
     for (const [id, job] of Object.entries(storedJobs ?? {})) jobBook.set(id, job)
     const storedPrefs = (await $.store.get('prefs')) as Prefs | undefined
     await update($, prefs, p => ({ ...p, model: host.defaults.model, effort: host.defaults.effort, ...(storedPrefs ?? {}) }))
+    // Gemini's default became Gemini 4 Neon, high (3.0.5): saved picks move to it once.
+    // Only picks that were the old default (Hydrogen, high) or never made move: a deliberate choice stays.
+    if (storedPrefs && (storedPrefs.defaults ?? 1) < DEFAULTS_VERSION) {
+      const wasDefault = (!storedPrefs.geminiModel || storedPrefs.geminiModel === 'gemini-4-hydrogen') && (!storedPrefs.geminiEffort || storedPrefs.geminiEffort === 'high')
+      await update($, prefs, p => ({ ...p, ...(wasDefault ? { geminiModel: GEMINI_DEFAULT.model, geminiEffort: GEMINI_DEFAULT.effort } : {}), defaults: DEFAULTS_VERSION }))
+      await persistPrefs($)
+    }
     await migrate($)
     await joinChats($, history)
     if (!thisChat() && !(await read($, consults)).length) await writeConsults($, () => history)
@@ -14275,7 +14734,15 @@ export const register: Register = (on, options) => {
     // Codex's version, account and models for the pane, without holding up the start; Antigravity's too, for Gemini.
     void preflight($).catch(() => undefined)
     // Gemini ready as last known (this session's), until the probe says: the default pick follows it.
-    const known = await read($, gemini)
+    // This session's last word on Gemini, else the last session's, until the probe answers.
+    let known = await read($, gemini)
+    if (!known) {
+      const stored = (await $.store.get('gemini').catch(() => undefined)) as GeminiInfo | undefined
+      if (stored && typeof stored === 'object') {
+        known = stored
+        await update($, gemini, () => stored)
+      }
+    }
     geminiOn = Boolean(known?.running && known.signedIn && !known.error)
     void probeGemini($, true).catch(() => undefined)
 
@@ -14300,7 +14767,7 @@ export const register: Register = (on, options) => {
     await offer({
       name: 'ask',
       description:
-        "Start a conversation with Codex (OpenAI's coding agent, on the user's Codex subscription) or Gemini (Google's, through the Antigravity app on the user's Google plan), or both at once: a review, a plan check, a question, a bug hunt, or anything else the user wants their own eyes and tools on. Use it only when the user asks for Codex, GPT, Gemini or Antigravity, in whatever words; never on your own initiative.\n\n" +
+        "Start a conversation with Codex (OpenAI's coding agent, on the user's Codex subscription) or Gemini (Google's, through the Antigravity app on the user's Google plan), or both at once: a review, a plan check, a question, a bug hunt, or anything else the user wants their own eyes and tools on. Start new work with it only when the user asks for Codex, GPT, Gemini or Antigravity, in whatever words; never on your own initiative. Once the user has asked, carry that work on yourself without asking again: replies, disputes, rechecks after your fixes, a failed round run again (retry), the next council round.\n\n" +
         `${PARTNERS_WORDS}\n\n` +
         'Pick by what the user means, not the words they use:\n' +
         '- check, review, look over, a second opinion on code: kind "review", scope by what they point at (uncommitted, the default; session, what you changed in this chat; branch; commit; files).\n' +
@@ -14315,7 +14782,7 @@ export const register: Register = (on, options) => {
         `- work on it together, split it between you: start a job with new_job, then hand Codex parts with ${TASK} and have it review yours, each with job.\n\n` +
         "In a conversation Codex can't change the user's files (its shell is read-only there), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
         `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}; to ask how it is going without steering it, ${PEEK}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
-        `The user's picks: Codex ${p.model}, ${p.effort} reasoning; Gemini ${p.geminiModel || GEMINI_DEFAULT.model}, ${p.geminiEffort || GEMINI_DEFAULT.effort}; default partner ${p.partner ?? 'both where it fits while Gemini is ready, else codex'} (both: reviews, questions, plans and joint reviews go to both; a task or council takes both only when you name partner "both"; a loop or job takes Codex). A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
+        `The user picks each partner's model and effort, and the default partner, in the Claudex pane; leave model, effort and partner out and their current picks apply (a default of both sends reviews, questions, plans and joint reviews to both; a task or council takes both only when you name partner "both"; a loop or job takes Codex). A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
         'Continue a conversation with reply_to (Codex keeps its context): your disputes after triage, a follow-up, or recheck: true after you fixed findings. Treat its findings as a colleague\'s: verify before you act. ' +
         'A plan review: leave plan empty to send the latest plan file; afterwards weigh each point, revise, and present the revised plan with a short "Codex review" section. A joint review: do your own review while Codex does its own, send yours with reply_to and mine, then compare and debate to one solution.',
       inputSchema: {
@@ -14356,6 +14823,7 @@ export const register: Register = (on, options) => {
             description: "With reply_to: the findings you disagree with and why (Codex's F ids, or in a joint review your own C ids it disputed). Codex concedes, holds or refines each.",
           },
           recheck: { type: 'boolean', description: 'With reply_to: ask Codex whether its findings are resolved by your changes.' },
+          retry: { type: 'boolean', description: 'With reply_to: run the conversation\'s failed or stopped latest round again, as it was (a transient failure: an agent restart, the network). Once; if it fails again, tell the user.' },
           mine: {
             type: 'array',
             items: {
@@ -14391,7 +14859,6 @@ export const register: Register = (on, options) => {
           effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], description: "Reasoning effort. Default: the user's pick; a recheck goes a step lighter than its conversation, never below medium. Gemini goes up to xhigh." },
           wait: { type: 'boolean', description: 'Block until Codex answers (minutes). Default false: its answer comes as a message. Never with partner both.' },
         },
-        required: ['request'],
       },
     })
 
@@ -14399,7 +14866,7 @@ export const register: Register = (on, options) => {
       name: 'task',
       description:
         "Hand Codex (or Gemini, with partner gemini) a piece of work to do itself, in a git worktree of its own: a copy of the repository with the user's current changes, so nothing touches the user's files until its diff is applied. Below, Codex means whichever partner does it. " +
-        `Use it only when the user asks Codex to make, change, fix or try something, in whatever words; never on your own initiative. Which tool fits other requests (and how build loops and jobs go): see ${ASK}. Runs take a few minutes and use the user's Codex quota; the user watches live. ` +
+        `Start a task only when the user asks Codex to make, change, fix or try something, in whatever words; never on your own initiative. Once the user has asked, carry that task on yourself without asking again: check its diff, then apply it, send it back with notes (revise) or discard it with ${APPLY}, and run a failed round again (action \"retry\"). Which tool fits other requests (and how build loops and jobs go): see ${ASK}. Runs take a few minutes and use the user's Codex quota; the user watches live. ` +
         `The call returns at once and a message brings Codex's summary and the path of its patch. While it works, Codex can ask or tell you things and you reach it with ${TELL}; ${PEEK} asks how it is going without steering it. Review the patch like a colleague's, then apply it, discard it, or send it back with notes with ${APPLY}.`,
       inputSchema: {
         type: 'object',
@@ -14443,7 +14910,7 @@ export const register: Register = (on, options) => {
         type: 'object',
         properties: {
           task: { type: 'string', description: 'The task id, like K7Q2.' },
-          action: { type: 'string', enum: ['apply', 'discard', 'revise'] },
+          action: { type: 'string', enum: ['apply', 'discard', 'revise', 'retry'] },
           notes: {
             type: 'string',
             description: 'revise: what Codex should change, specific and short (file, what is wrong, what to do). apply or discard: your verdict in a sentence, shown to the user.',
@@ -14504,7 +14971,7 @@ export const register: Register = (on, options) => {
     await offer({
       name: 'council',
       description:
-        "Convene a council on a piece of work: you and Codex (or Gemini, or both: partner) each review it on your own and score it out of 10, round after round, until every seat reaches the user's bar. With partner both it is a council of three: Codex's and Gemini's councils side by side, your one seat in both. Use it when the user asks for a council, in whatever words (\"council this\", \"get it to 9/10\", \"get it to 9.5\", \"score it until it's ready\"); never on your own initiative.\n\n" +
+        "Convene a council on a piece of work: you and Codex (or Gemini, or both: partner) each review it on your own and score it out of 10, round after round, until every seat reaches the user's bar. With partner both it is a council of three: Codex's and Gemini's councils side by side, your one seat in both. Use it when the user asks for a council, in whatever words (\"council this\", \"get it to 9/10\", \"get it to 9.5\", \"score it until it's ready\"); never on your own initiative. Once the user has asked, carry that work on yourself without asking again: rechecks after your fixes, a failed round run again (retry), the next council round.\n\n" +
         'How it goes:\n' +
         '- Before you start it, fix what you already know is wrong and run the checks: the council scores the work as it is.\n' +
         `- action "start" (target: the user's bar, default ${COUNCIL_TARGET}; rounds: the most it sits, default ${COUNCIL_ROUNDS}): Codex scores round 1 while you take your seat, reviewing on your own (best in a fresh read-only subagent, so you are not scoring your own work). Hand your seat in with action "score". Codex's score stays sealed from you until yours is in; then both are revealed together and the user sees the scoreboard.\n` +
@@ -14516,7 +14983,7 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['start', 'score', 'next', 'end'], description: 'start a council; score: hand in your seat for the current round; next: start the next round after your fixes; end: close it early.' },
+          action: { type: 'string', enum: ['start', 'score', 'next', 'end', 'retry'], description: 'start a council; score: hand in your seat for the current round; next: start the next round after your fixes; end: close it early; retry: run a failed round again (in a council of three, the half that failed).' },
           partner: {
             type: 'string',
             enum: ['codex', 'gemini', 'both'],
@@ -14694,7 +15161,8 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
-    host.turnRunning = true
+    // A subagent's turn is not Claude's own: turn.complete leaves those alone too, so the flag would stick.
+    if (!e.agentId) host.turnRunning = true
     void $.session
       .model()
       .then(id => {
@@ -14762,7 +15230,7 @@ export const register: Register = (on, options) => {
   // Our Buttons in the pane and the band keep the ring where it is; our
   // fields (Inputs, Selects) take it, since typing needs the focus there.
   on('ui.focus', async ($, e, next) => {
-    if (e.origin.kind !== 'person' || !e.element || e.plugin !== 'codex') return next(e)
+    if (e.origin.kind !== 'person' || !e.element || e.plugin !== 'claudex') return next(e)
     if (FIELD_KEYS.test(e.element)) return next(e)
     return {}
   })
@@ -14785,6 +15253,7 @@ export const register: Register = (on, options) => {
       reply_to?: string
       disputes?: { finding?: string; reason?: string }[]
       recheck?: boolean
+      retry?: boolean
       mine?: { severity?: string; title?: string; file?: string; line?: number; detail?: string; suggestion?: string }[]
       my_take?: string
       evidence?: string
@@ -14808,6 +15277,12 @@ export const register: Register = (on, options) => {
     // A default of both (not named) fits a review, not a loop or job: those take Codex.
     if (asked === 'both' && String(a.partner ?? '').trim().toLowerCase() !== 'both' && (a.loop || a.job || a.new_job)) asked = 'codex'
     if (a.reply_to && a.new_job?.trim()) return { deny: 'new_job starts a new conversation: drop reply_to, or drop new_job to carry on this one.' }
+    // A failed round, run again by Claude itself.
+    if (a.retry) {
+      if (!a.reply_to) return { deny: 'retry runs a conversation\'s failed round again: give reply_to.' }
+      const done = await retryThread($, String(a.reply_to).trim().toUpperCase().replace(/-\d+$/, ''), a.go_ahead === true)
+      return done.ok ? { result: done.text } : { deny: done.text }
+    }
     // Claude's own findings for a joint review start nothing new by themselves.
     if (a.reply_to && Array.isArray(a.mine)) {
       const thread = String(a.reply_to).trim().toUpperCase().replace(/-\d+$/, '')
@@ -14933,13 +15408,13 @@ export const register: Register = (on, options) => {
       launch($, consult.id, prompt)
       launch($, twin.consult.id, twin.prompt)
       return {
-        result: `Joint review, three ways: Codex (${codexName(consult.model)}, ${consult.effort}) in ${consult.thread} and Gemini (${codexName(twin.consult.model)}, ${twin.consult.effort}) in ${twin.consult.thread} are each reviewing on their own, and the user watches both live. Now do your own independent review of the same thing; do not wait for them. When you are done, send your findings once with ${ASK} (reply_to "${consult.thread}", mine: your findings, my_take: the solution you propose): they go to both. Each partner's findings stay sealed until yours are in; then each compares notes with yours, and you settle on one solution with both.`,
+        result: `Joint review, three ways: ${modelLabel(consult)} (${consult.effort}) in ${consult.thread} and ${modelLabel(twin.consult)} (${twin.consult.effort}) in ${twin.consult.thread} are each reviewing on their own, and the user watches both live. Now do your own independent review of the same thing; do not wait for them. When you are done, send your findings once with ${ASK} (reply_to "${consult.thread}", mine: your findings, my_take: the solution you propose): they go to both. Each partner's findings stay sealed until yours are in; then each compares notes with yours, and you settle on one solution with both.`,
       }
     }
     if (twin) {
       launch($, consult.id, prompt)
       launch($, twin.consult.id, twin.prompt)
-      const said = (c: Consult) => `${nameOf(c)} (${codexName(c.model)}, ${c.effort}) in ${c.thread}`
+      const said = (c: Consult) => `${modelLabel(c)} (${c.effort}) in ${c.thread}`
       return {
         result: `Asked both, side by side: ${said(consult)}, and ${said(twin.consult)}. Each works on its own and the user watches both live. Each answer arrives as a message of its own, usually in a few minutes; when both are in, weigh them together: what both found counts most, and where they differ, check the code. Tell the user both are on it, and carry on with other work if there is any.`,
       }
@@ -15001,8 +15476,14 @@ export const register: Register = (on, options) => {
       reason?: string
       partner?: string
     }
+    if (a.action === 'retry') {
+      const id0 = String(a.council ?? '').trim()
+      if (!id0) return { deny: 'Name the council: council "K7Q2".' }
+      const done = await retryThread($, shownThread(await all($), id0.toUpperCase().replace(/-\d+$/, '')), a.go_ahead === true)
+      return done.ok ? { result: done.text } : { deny: done.text }
+    }
     const action = a.action === 'score' || a.action === 'next' || a.action === 'end' ? a.action : 'start'
-    const id = String(a.council ?? '').trim().toUpperCase().replace(/-\d+$/, '')
+    let id = String(a.council ?? '').trim().toUpperCase().replace(/-\d+$/, '')
     // A council of three (partner both) sits as two councils side by side, one a partner, with Claude's one seat in both.
     const named = String(a.partner ?? '').trim().toLowerCase() === 'both'
     const wanted = action === 'start' ? wantedPartner(a.partner, a.model, await read($, prefs)) : partnerOf(threadOf(await all($), id)[0])
@@ -15019,7 +15500,7 @@ export const register: Register = (on, options) => {
     if (action !== 'start' && !id) return { deny: `Name the council: council "K7Q2", from the message that started it.` }
     const parked = (Array.isArray(a.parked) ? a.parked : []).map(x => ({ title: String(x?.title ?? '').trim(), detail: String(x?.detail ?? '').trim() || undefined })).filter(x => x.title)
     if (action === 'score') {
-      if (!Number.isFinite(Number(a.score))) return { deny: 'Give your seat\'s score: score, a number from 0 to 10, to one decimal place.' }
+      if (!isScore(a.score)) return { deny: 'Give your seat\'s score: score, a number from 0 to 10, to one decimal place.' }
       const found = (Array.isArray(a.findings) ? a.findings : []).map(x => ({
         severity: (x.severity === 'high' || x.severity === 'low' ? x.severity : 'medium') as Finding['severity'],
         title: String(x.title ?? '').trim() || 'Untitled',
@@ -15028,6 +15509,15 @@ export const register: Register = (on, options) => {
         detail: String(x.detail ?? '').trim(),
         suggestion: x.suggestion?.trim() || undefined,
       }))
+      // A council of three: the seat goes first to the half whose round waits for it, whichever id Claude named
+      // (the one shown may have passed already, and its twin still be scoring).
+      const waitsForSeat = (t: string) => {
+        const st = councilState(list0s, t)
+        return Boolean(st && !st.seatIn && (st.phase === 'seat' || st.phase === 'scoring'))
+      }
+      const list0s = await all($)
+      const twin0 = threadOf(list0s, id)[0]?.twin
+      if (!waitsForSeat(id) && twin0 && waitsForSeat(twin0)) id = twin0
       try {
         const seat = { score: Number(a.score), summary: String(a.summary ?? '').trim() || `Scored ${scoreText(clampScore(a.score))}/10.`, gap: a.gap, findings: found, parked, toolUseId: e.tool_use_id }
         let text = await submitSeat($, id, seat)
@@ -15045,8 +15535,14 @@ export const register: Register = (on, options) => {
         const s = councilState(await all($), id)
         if (s?.revealed) {
           const m = s.board[s.n - 1] as CouncilMark
-          $.ui.toast(s.phase === 'passed' ? `The council passes · ${bothScores(m)}` : `Council round ${s.n} · ${bothScores(m)} · bar ${s.target}`, { timeoutMs: 6000 })
-          await markHanded($, [s.last.id])
+          $.ui.toast(s.phase === 'passed' ? `The council passes · ${bothScores(m, partnerOf(s.head))}` : `Council round ${s.n} · ${bothScores(m, partnerOf(s.head))} · bar ${s.target}`, { timeoutMs: 6000 })
+          // Both halves revealed in this one call: neither goes to Claude again.
+          const revealedIds = [s.last.id, ...groupThreads(await all($), id).slice(1).flatMap(t => {
+            const st = councilState(list0s, t)
+            return st ? [threadOf(list0s, t).slice(-1)[0]?.id ?? ''] : []
+          })].filter(Boolean)
+          for (const r of revealedIds) delivered.add(r)
+          await markHanded($, revealedIds)
         }
         return { result: text }
       } catch (err) {
@@ -15064,7 +15560,19 @@ export const register: Register = (on, options) => {
         return { deny: message(err) }
       }
     }
-    const stop = await guard($, a.go_ahead === true, three ? ['codex', 'gemini'] : [sitting])
+    const list0g = await all($)
+    // On next, every partner whose council moves on: both halves of a council of three that still sit.
+    const runs: Partner[] = (() => {
+      if (action !== 'next') return three ? ['codex', 'gemini'] : [sitting]
+      const l = list0g
+      const f = shownThread(l, id)
+      const halves = [f, ...(threadOf(l, f)[0]?.twin ? [threadOf(l, f)[0]?.twin as string] : [])].filter(t => {
+        const st = councilState(l, t)
+        return st && st.phase !== 'passed' && st.phase !== 'ended'
+      })
+      return [...new Set((halves.length ? halves : [id]).map(t => partnerOf(threadOf(l, t)[0])))]
+    })()
+    const stop = await guard($, a.go_ahead === true, runs)
     if (stop) return { deny: stop }
     // Claude's own screenshots, for the round this call starts.
     const pictures = (Array.isArray(a.images) ? a.images : []).map(String).map(resolvePath)
@@ -15091,8 +15599,21 @@ export const register: Register = (on, options) => {
         }
         return { fixed: fixedAll.filter(ours), declined: declinedAll.filter(d => ours(d.id)) }
       }
+      // Every id named is one this council knows the shape of: none disappears in the split between the halves.
+      const letters = pair.length > 1 ? /^[CFG]\d+$/i : /^[CF]\d+$/i
+      const stray = [...fixedAll, ...declinedAll.map(d => d.id)].filter(x => !letters.test(x.trim()))
+      if (stray.length) return { deny: `Unknown finding ids: ${stray.join(', ')}. This council's findings are ${pair.length > 1 ? "F (Codex's), G (Gemini's) and C (yours)" : 'F (the partner\'s) and C (yours)'}.` }
+      // One move at a time: a second next while the first is starting the rounds would start them twice.
+      if (advancing.has(first)) return { deny: `Council ${first} is already moving on to its next round.` }
+      advancing.add(first)
       const lines: string[] = []
       try {
+        // Both halves of a council of three must be able to move on before either starts: else one runs ahead
+        // and the pair goes out of step for good.
+        for (const t of sitting2.length ? sitting2 : [id]) {
+          const own = mineOf(t)
+          await nextCouncilRound($, t, { fixed: own.fixed, declined: own.declined, goAhead: a.go_ahead === true, from: 'claude', background: true, dryRun: true })
+        }
         for (const t of sitting2.length ? sitting2 : [id]) {
           const own = mineOf(t)
           const started = await nextCouncilRound($, t, {
@@ -15106,17 +15627,25 @@ export const register: Register = (on, options) => {
             toolUseId: e.tool_use_id,
             background: true,
           })
+          if (!started) continue
           launch($, started.consult.id, started.prompt)
           const s = councilState(await all($), t) as CouncilState
           lines.push(voice(s.head, `Round ${s.n} of ${s.max} of council ${t} has started: Codex is scoring the work again, with its context.`))
         }
-        const s = councilState(await all($), first) as CouncilState
+        const list1n = await all($)
+        const s = councilState(list1n, first) as CouncilState
         const both = sitting2.length > 1
         return {
-          result: `${lines.join(' ')}${both ? ' Both partners score it again, each in its own council, and the user watches one scoreboard of three.' : ' The user watches the scoreboard.'} ${seatWords(first, s.target, s.last)}`,
+          result: `${lines.join(' ')}${both ? ' Both partners score it again, each in its own council, and the user watches one scoreboard of three.' : ' The user watches the scoreboard.'} ${(() => {
+            const at = sitting2[0] ?? first
+            const st = councilState(list1n, at) as CouncilState
+            return seatWords(at, st.target, st.last)
+          })()}`,
         }
       } catch (err) {
         return { deny: [...lines, message(err)].join(' ') }
+      } finally {
+        advancing.delete(first)
       }
     }
     // Start: what it looks at, the bar and the rounds, then Codex's first round; Claude takes its seat meanwhile.
@@ -15187,7 +15716,7 @@ export const register: Register = (on, options) => {
       await patch($, other.consult.id, c => ({ ...c, twin: consult.thread }))
       launch($, other.consult.id, other.prompt)
       return {
-        result: `A council of three sits: you, Codex (${codexName(consult.model)}, ${consult.effort}) and Gemini (${codexName(other.consult.model)}, ${other.consult.effort}), up to ${plural(rounds, 'round')}, bar ${target}/10. It runs as two councils side by side, Codex's ${consult.thread} and Gemini's ${other.consult.thread}, with your one seat in both: hand in your seat once (council "${consult.thread}"), and it goes into both. Each partner's score stays sealed until yours is in. Between rounds, fix what both found in scope, then call next on each council with its own finding ids. The work is ready when both councils pass. ${seatWords(consult.thread, target, consult)}`,
+        result: `A council of three sits: you, ${modelLabel(consult)} (${consult.effort}) and ${modelLabel(other.consult)} (${other.consult.effort}), up to ${plural(rounds, 'round')}, bar ${target}/10. It runs as two councils side by side, Codex's ${consult.thread} and Gemini's ${other.consult.thread}, with your one seat in both: hand in your seat once (council "${consult.thread}"), and it goes into both. Each partner's score stays sealed until yours is in. Between rounds, fix what both found in scope, then call next once, on council ${consult.thread}, with all you fixed and declined (F for Codex's, G for Gemini's, C for yours): it moves both councils. The work is ready when both councils pass. ${seatWords(consult.thread, target, consult)}`,
       }
     }
     return {
@@ -15265,7 +15794,7 @@ export const register: Register = (on, options) => {
       launch($, consult.id, prompt)
       launch($, other.consult.id, other.prompt)
       return {
-        result: `Both are building it, side by side, each in a worktree of its own: Codex (${codexName(consult.model)}, ${consult.effort}) as task ${consult.thread}, and Gemini (${codexName(other.consult.model)}, ${other.consult.effort}) as task ${other.consult.thread}. The user watches both live. Each version arrives as a message of its own; when both are in, compare the two patches and keep the better one (apply it with ${APPLY}, discard the other). Tell the user both are on it.`,
+        result: `Both are building it, side by side, each in a worktree of its own: ${modelLabel(consult)} (${consult.effort}) as task ${consult.thread}, and ${modelLabel(other.consult)} (${other.consult.effort}) as task ${other.consult.thread}. The user watches both live. Each version arrives as a message of its own; when both are in, compare the two patches and keep the better one (apply it with ${APPLY}, discard the other). Tell the user both are on it.`,
       }
     }
     const jobNews = jobStarted ? `Started job ${jobStarted} (“${consult.job?.title}”), with this task as its first part. ${jobBrief(jobStarted, 'the user')}\n\n` : ''
@@ -15289,6 +15818,12 @@ export const register: Register = (on, options) => {
     const a = e as unknown as { task?: string; action?: string; notes?: string; go_ahead?: boolean; files?: string[] }
     const id = String(a.task ?? '').trim().toUpperCase().replace(/-\d+$/, '')
     const only = Array.isArray(a.files) && a.files.length ? a.files.map(String) : undefined
+    // A task round that failed (an agent restart, the network): run again, as it was.
+    if (a.action === 'retry') {
+      if (!id) return { deny: 'Name the task: task "K7Q2".' }
+      const done = await retryThread($, id, a.go_ahead === true)
+      return done.ok ? { result: done.text } : { deny: done.text }
+    }
     if (a.action === 'revise') {
       try {
         const r = { from: 'claude' as const, notes: String(a.notes ?? ''), toolUseId: e.tool_use_id, goAhead: a.go_ahead === true }
@@ -15382,6 +15917,9 @@ export const register: Register = (on, options) => {
     const list = await all($)
     // A joint review's two looks stay independent until Claude's findings are in, now or next.
     const wantHead = want ? threadOf(list, want)[0] : undefined
+    if (wantHead?.council) {
+      return { result: `${want} is a council: its rounds score on their own, so notes do not go to them. Between rounds, what you fixed and declined goes with ${COUNCIL} (action "next").` }
+    }
     if (wantHead && (wantHead.kind === 'joint' || wantHead.kind === 'compare') && !wantHead.mine) {
       return { result: `${want} is a joint review: Codex looks on its own while you do, so nothing goes to it until your findings do, with ${ASK} (reply_to "${want}", mine).` }
     }
@@ -15405,8 +15943,12 @@ export const register: Register = (on, options) => {
     }
     if (!want && live.length > 1) return { result: `Codex is running ${live.map(c => `${c.thread} (${cut(c.title, 40)})`).join(', ')}: say which with id.` }
     const target = live[0] as Consult
+    const targetHead = threadOf(list, target.thread)[0]
+    if (target.kind === 'council' || targetHead?.council) {
+      return { result: `${target.thread} is a council round: it scores on its own, so notes do not go to it. Between rounds, what you fixed and declined goes with ${COUNCIL} (action "next").` }
+    }
     // A joint review's two looks stay independent until Claude's findings are in.
-    if (target.kind === 'joint' || target.kind === 'compare') {
+    if ((target.kind === 'joint' || target.kind === 'compare') && !targetHead?.mine) {
       return { result: `${target.thread} is a joint review: Codex looks on its own while you do, so nothing goes to it until your findings do, with ${ASK} (reply_to "${target.thread}", mine).` }
     }
     const sent = await tellCodex($, target.id, text, 'claude', a.question?.trim() || undefined, when)

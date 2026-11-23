@@ -74,7 +74,7 @@
 //
 // The prompt comes on stdin. Closing this helper closes Codex: the app server
 // exits when its input ends.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { VERSION, compactPictures, flags } from './lib.mjs'
@@ -701,6 +701,16 @@ function itemCompleted(item, at) {
     out({ type: 'item.completed', item: { id: item.id, type: 'reasoning', text }, ...times })
   } else if (item.type === 'agentMessage') {
     printed.add(String(item.id))
+    // An answer OpenAI's moderation hid or blocked (Codex 0.171): said plainly, and its text never passed on.
+    const display = item.moderation?.display
+    const withheld = Boolean(display && (display.mode === 'block' || display.mode === 'hide'))
+    if (withheld) {
+      const why = display.reason?.kind ? ` (${display.reason.kind})` : ''
+      out({ type: 'notice', kind: 'warning', text: `OpenAI's moderation ${display.mode === 'block' ? 'blocked' : 'hid'} Codex's answer${why}.` })
+      messages.delete(String(item.id))
+      flushStream(`m:${item.id}`)
+      return
+    }
     if (item.phase !== 'commentary') sawAnswer = true
     flushStream(`m:${item.id}`)
     messages.delete(String(item.id))
@@ -815,9 +825,14 @@ function turnUsage() {
   return { input_tokens: d('inputTokens'), cached_input_tokens: d('cachedInputTokens'), output_tokens: d('outputTokens'), reasoning_output_tokens: d('reasoningOutputTokens') }
 }
 
+/** The turn's end being written (its last items read back, then its result): a stop then waits for it. */
+let completing
+
 async function turnCompleted(turn) {
   if (turnDone) return
   turnDone = true
+  let done = () => undefined
+  completing = new Promise(resolve => (done = resolve))
   // What was still waiting to be shown goes out first.
   if (diffTimer) {
     clearTimeout(diffTimer)
@@ -836,6 +851,7 @@ async function turnCompleted(turn) {
   for (const note of early.splice(0)) out({ type: 'steer.failed', id: note.id, text: note.text, from: note.from, error: 'Codex had already finished' })
   for (const note of earlyAsides.splice(0)) out({ type: 'aside.failed', id: String(note.id ?? ''), error: 'Codex had already finished' })
   for (const key of [...streamTimers.keys()]) flushStream(key)
+  done()
   // A failed turn is no success: the exit code says so too, for whoever reads only that.
   finish(turn.status === 'completed' || turn.status === 'interrupted' ? 0 : 3)
 }
@@ -886,6 +902,8 @@ function aside(note) {
 
 async function stop() {
   if (stopping || finished) return
+  // The turn has ended and its result is being written: it goes out whole, and the run ends with it.
+  if (completing) return void completing.then(() => finish(0))
   stopping = true
   for (const call of [...asked.keys()]) reply(call, 'The run was stopped.', false, false)
   for (const call of [...permits.keys()]) permitAnswer(call, false)
@@ -979,7 +997,9 @@ function finish(code) {
   // The app server leaves when its input ends; make sure of it.
   const timer = setTimeout(() => {
     try {
-      child?.kill()
+      // On Windows a kill ends codex.exe alone: the commands and MCP servers it started go with its whole tree.
+      if (process.platform === 'win32' && child?.pid) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 })
+      else child?.kill()
     } catch {}
     leave(code)
   }, 1500)
@@ -1003,6 +1023,13 @@ function sweepRuns() {
       const path = join(runs, name)
       if (path === inbox) continue
       try {
+        if (name === 'images') {
+          for (const file of readdirSync(path)) {
+            const p = join(path, file)
+            if (Date.now() - statSync(p).mtimeMs > STALE_INBOX_MS) rmSync(p, { force: true })
+          }
+          continue
+        }
         const st = statSync(path)
         if (st.isDirectory() && Date.now() - st.mtimeMs > STALE_INBOX_MS) rmSync(path, { recursive: true, force: true })
       } catch {}
@@ -1180,7 +1207,7 @@ async function main() {
   let outputSchema
   if (opts.schema) outputSchema = JSON.parse(readFileSync(opts.schema, 'utf8'))
   // Large pictures go as smaller JPEG copies: the thread keeps every round's, and a request takes 512 MiB of them at most.
-  const sent = compactPictures(images)
+  const sent = await compactPictures(images)
   if (sent.length) out({ type: 'images.sent', count: sent.length, bytes: sent.reduce((n, x) => n + x.bytes, 0), shrunk: sent.filter(x => x.path !== x.from).length })
   const input = [...sent.map(x => ({ type: 'localImage', path: x.path })), { type: 'text', text: prompt, text_elements: [] }]
   let additionalContext

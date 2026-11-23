@@ -43,6 +43,11 @@ try {
   Add-Type -AssemblyName System.Drawing
   $img = [System.Drawing.Image]::FromFile($In)
   try {
+    # A photo's EXIF orientation (0x0112), applied: System.Drawing leaves it to the viewer, so a phone photo would go sideways.
+    if ($img.PropertyIdList -contains 274) {
+      $flip = @{ 2 = 'RotateNoneFlipX'; 3 = 'Rotate180FlipNone'; 4 = 'Rotate180FlipX'; 5 = 'Rotate90FlipX'; 6 = 'Rotate90FlipNone'; 7 = 'Rotate270FlipX'; 8 = 'Rotate270FlipNone' }[[int]$img.GetPropertyItem(274).Value[0]]
+      if ($flip) { $img.RotateFlip([System.Drawing.RotateFlipType]$flip) }
+    }
     $result = [ordered]@{ ok = $true; width = $img.Width; height = $img.Height }
     foreach ($job in $jobs) {
       $floor = if ($job.floor) { [int]$job.floor } else { 36 }

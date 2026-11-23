@@ -41,12 +41,14 @@ const fail = (stage, error) => finish({ ok: false, stage, error: String(error).s
 const versionOf = ua => /\/(\d+\.\d+\.\d+[^\s(]*)/.exec(String(ua))?.[1] ?? null
 
 let child
+const timer = setTimeout(() => fail('handshake', 'Codex did not answer within 20 s'), 20_000)
 try {
   child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
 } catch (err) {
   fail('start', err instanceof Error ? err.message : String(err))
 }
-const timer = setTimeout(() => fail('handshake', 'Codex did not answer within 20 s'), 20_000)
+// Nothing started: the answer is out, and nothing below may touch the missing process.
+if (!child) await new Promise(() => undefined)
 const send = message => {
   try {
     child.stdin.write(`${JSON.stringify(message)}\n`)

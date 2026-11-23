@@ -21,7 +21,7 @@ by step), and the Claudex pane (`/claudex`). It works on macOS and Windows.
 ## What you need
 
 - **Claude Code**, the desktop app or the terminal.
-- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 3.0 is checked with Codex 0.164 to 0.169, and with Antigravity's agent 2.32.
+- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 3.0 is checked with Codex 0.164 to 0.171, and with Antigravity's agent 2.34.
 - **For Gemini (optional): the Antigravity app**, signed in once with your Google account. It doesn't need to be open: Claudex starts Antigravity's agent itself.
 - **Node.js 20 or newer** (`brew install node` on a Mac).
 - **git.**

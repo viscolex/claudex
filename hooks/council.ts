@@ -90,8 +90,12 @@ function kickerOf(b: CouncilBoard) {
               : b.phase === 'fixing'
                 ? 'Claude fixing'
                 : b.claude.face === 'sealed'
-                  ? 'Codex scoring'
-                  : 'both scoring'
+                  ? b.gemini
+                    ? 'Codex and Gemini scoring'
+                    : 'Codex scoring'
+                  : b.gemini
+                    ? 'all three scoring'
+                    : 'both scoring'
   return `Council: ${doing} · ${round}`
 }
 

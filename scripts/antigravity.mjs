@@ -29,14 +29,15 @@
 //     -Sandbox read-only|workspace-write -Schema <file> -Inbox <dir> [-Thread <conversation id>]
 //     [-Images <JSON array>] [-Title <name>] [-Envelope 1]
 //
-// -Model is a Claudex Gemini model id (gemini-4-argon, gemini-4-hydrogen, gemini-3.8-flash, ...: the
+// -Model is a Claudex Gemini model id (gemini-4-neon, gemini-4-argon, gemini-4-hydrogen, gemini-3.8-flash, ...: the
 // name Antigravity shows, in lower case with dashes) and -Effort the variant (low, medium, high, xhigh);
 // the nearest variant Antigravity offers is used. The prompt comes on stdin, as { prompt, instructions?,
 // context? } with -Envelope.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { compactPictures, flags, home, mac, windows } from './lib.mjs'
 
 const opts = flags()
@@ -175,7 +176,7 @@ export async function startOwnAgent(ms = 20_000) {
       return { signIn: true }
     }
     const port = /random port at (\d+) for HTTP(?!S)/.exec(log)?.[1]
-    if (port) return { httpPort: Number(port), csrfToken, lsVersion: version, own: true, stop }
+    if (port) return { httpPort: Number(port), csrfToken, lsVersion: version, own: true, stop, pid: child.pid }
     await new Promise(done => setTimeout(done, 100))
   }
   stop()
@@ -232,7 +233,7 @@ async function call(hub, method, body = {}, ms = 60_000) {
 // ---------------------------------------------------------------------------
 // Models: Antigravity names them "Gemini 4 Argon (Medium)"; Claudex as gemini-4-argon with an effort
 
-const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max']
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 export const slug = name =>
   String(name)
     .toLowerCase()
@@ -282,8 +283,10 @@ const shown = new Map()
 const diff = new Map()
 let answer = ''
 let lastError = ''
+/** The turn was cut short (watchdog, agent gone): it ends as a failure whatever it had said before. */
+let cutShort = false
 
-const uriOf = path => `file:///${String(path).replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `${d.toLowerCase()}%3A`)}`
+const uriOf = path => pathToFileURL(String(path)).href.replace(/^file:\/\/\/([A-Za-z]):/, (_, d) => `file:///${d.toLowerCase()}%3A`)
 const pathOf = uri => {
   try {
     const p = decodeURIComponent(String(uri).replace(/^file:\/\/\/?/, ''))
@@ -297,6 +300,10 @@ const shortPath = uri => {
   const rel = relative(cwd, p)
   return rel && !rel.startsWith('..') ? rel.replace(/\\/g, '/') : p
 }
+
+/** How long a conversation may change nothing before the run ends: with nothing running, and with a step running (a long command). */
+const QUIET_MS = 15 * 60_000
+const RUNNING_QUIET_MS = 90 * 60_000
 
 const DONE = new Set(['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_ERROR', 'CORTEX_STEP_STATUS_CANCELED', 'CORTEX_STEP_STATUS_INTERRUPTED', 'CORTEX_STEP_STATUS_CLEARED', 'CORTEX_STEP_STATUS_INVALID'])
 const bodyOf = step => {
@@ -430,12 +437,21 @@ function printStep(step, index) {
 }
 
 /** Gemini's steps since the first one not yet done, printed. */
+/** The conversation's steps as last read: a poll reads again only from the first that may still change. */
+let stepCache = []
+
 async function poll() {
   if (!cascadeId) return []
-  const res = await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)
-  const steps = res.steps ?? []
-  steps.forEach((s, i) => printStep(s, i))
-  return steps
+  // A long run has hundreds of steps: only those from the first unfinished one (and the one before, whose
+  // output may still be settling) are read again, not the whole conversation every second.
+  // A resumed conversation's earlier rounds (before firstStep) are history: never read again or printed.
+  let from = stepCache.findIndex((x, i) => i >= firstStep && !DONE.has(String(x.status)))
+  if (from < 0) from = stepCache.length
+  from = Math.max(firstStep, from - 1)
+  const res = await call(hub, 'GetCascadeTrajectorySteps', { cascadeId, ...(from ? { stepOffset: from } : {}) }, 30_000)
+  stepCache = [...stepCache.slice(0, from), ...(res.steps ?? [])]
+  for (let i = from; i < stepCache.length; i++) printStep(stepCache[i], i)
+  return stepCache
 }
 
 /** Token counts over the turn's steps, in appserver.mjs's shape. */
@@ -458,6 +474,11 @@ function usageOf(steps, from) {
 /** The JSON object in Gemini's answer (it may wrap it in a code fence or a sentence), as compact JSON; else the text. */
 export function jsonAnswer(text) {
   const t = String(text ?? '').trim()
+  // A whole answer that is JSON already stands as it is: its own fields may hold fenced JSON examples.
+  try {
+    const whole = JSON.parse(t)
+    if (whole && typeof whole === 'object') return JSON.stringify(whole)
+  } catch {}
   const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(t)
   const body = fenced ? fenced[1].trim() : t
   for (const candidate of [body, body.slice(body.indexOf('{'), body.lastIndexOf('}') + 1)]) {
@@ -509,7 +530,7 @@ const MAX_PICTURE_BYTES = 14 * 1024 * 1024
  * "inlineData"; its older "images" field, and "media" with any other field, are accepted and dropped without
  * a word), and a note that names each one in order, and any left out, so Gemini knows what it is looking at.
  */
-function picturesOf() {
+async function picturesOf() {
   let list = []
   try {
     list = JSON.parse(opts.images || '[]')
@@ -520,7 +541,7 @@ function picturesOf() {
   const left = []
   let bytes = 0
   // Large pictures as smaller JPEG copies, so more of them fit in a message.
-  const copies = new Map(compactPictures((Array.isArray(list) ? list : []).map(String).filter(p => existsSync(p))).map(x => [x.from, x.path]))
+  const copies = new Map((await compactPictures((Array.isArray(list) ? list : []).map(String).filter(p => existsSync(p)))).map(x => [x.from, x.path]))
   for (const p of (Array.isArray(list) ? list : []).map(String)) {
     const type = types[extname(p).toLowerCase()]
     if (!type || !existsSync(p)) {
@@ -547,6 +568,8 @@ function picturesOf() {
   ]
     .filter(Boolean)
     .join('\n\n')
+  // Not only Gemini hears of pictures it did not get: the mod shows it on the card and tells Claude.
+  if (left.length) out({ type: 'notice', kind: 'pictures', text: `Gemini got ${media.length} of ${media.length + left.length} pictures. Not attached: ${left.join('; ')}` })
   return { media, note }
 }
 
@@ -579,15 +602,18 @@ async function steer(note) {
 
 /** Gemini's work so far in this turn, as text another call can read: its task, what it read, ran and said. */
 function snapshotOf(steps) {
-  const parts = []
+  // The task first; then the newest work, back to the oldest that still fits (a side question is about where
+  // Gemini is now, not its first file reads); shown in order. Older file reads beyond the budget keep their path.
+  const head = []
+  const later = []
   let budget = 40_000
+  let collect = head
   const add = text => {
-    if (budget <= 0 || !text) return
-    const t = text.length > budget ? `${text.slice(0, budget)}\n[...]` : text
-    budget -= t.length
-    parts.push(t)
+    if (!text) return
+    collect.push(text)
   }
   for (const s of steps.slice(firstStep)) {
+    collect = String(s.type ?? '').includes('USER_INPUT') && !head.length ? head : later
     const type = String(s.type ?? '').replace('CORTEX_STEP_TYPE_', '')
     const b = bodyOf(s)
     if (type === 'USER_INPUT') add(`Your task (the message you were given):\n${String(b.userResponse ?? (b.items ?? []).map(i => i.text ?? '').join('\n')).slice(0, 6000)}`)
@@ -604,7 +630,15 @@ function snapshotOf(steps) {
     else if (type === 'LIST_DIRECTORY') add(`You listed ${shortPath(b.directoryPathUri ?? '') || '.'}.`)
     else if (['CODE_ACTION', 'FILE_CHANGE'].includes(type)) add(`You changed a file${b.absolutePathUri ? ` (${shortPath(b.absolutePathUri)})` : ''}.`)
   }
-  return parts.join('\n\n')
+  const fit = text => {
+    if (budget <= 0) return /^You read ([^:\n]+):/.exec(text)?.[0]?.replace(/:$/, ' (earlier).') ?? ''
+    const t = text.length > budget ? `${text.slice(0, budget)}\n[...]` : text
+    budget -= t.length
+    return t
+  }
+  const top = head.map(fit)
+  const kept = [...later].reverse().map(fit).reverse()
+  return [...top, ...kept].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -630,11 +664,15 @@ async function aside(note) {
   }
 }
 
+/** The turn has ended and its result is being read and written: a stop then lets it finish. */
+let finishing = false
+
 async function stop() {
-  if (stopping || finished) return
+  if (stopping || finished || finishing) return
   stopping = true
   if (cascadeId && !turnDone) {
-    await call(hub, 'CancelCascadeInvocation', { cascadeId }, 15_000).catch(() => undefined)
+    // Its background terminals (a dev server, a long render) go with it.
+    await call(hub, 'CancelCascadeInvocation', { cascadeId, killBackgroundTasks: true }, 15_000).catch(() => undefined)
     turnDone = true
     out({ type: 'turn.interrupted', usage: usageOf(await poll().catch(() => []), firstStep) })
   }
@@ -697,6 +735,20 @@ function finish(code) {
   try {
     if (inbox) rmSync(inbox, { recursive: true, force: true })
   } catch {}
+  // Our own headless agent goes with the run: asked to leave, then its whole tree ended if it lingers.
+  if (hub?.own && hub.pid) {
+    try {
+      hub.stop?.()
+    } catch {}
+    setTimeout(() => {
+      try {
+        if (windows) spawnSync('taskkill', ['/PID', String(hub.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 })
+        else process.kill(hub.pid)
+      } catch {}
+      leave(code)
+    }, 1500)
+    return
+  }
   leave(code)
 }
 
@@ -713,6 +765,7 @@ let firstStep = 0
 
 async function main() {
   let text = ''
+  process.stdin.setEncoding('utf8')
   for await (const chunk of process.stdin) text += chunk
   let envelope = { prompt: text }
   if (opts.envelope) {
@@ -756,7 +809,8 @@ async function main() {
     if (opts.thread) {
       cascadeId = String(opts.thread)
       try {
-        firstStep = ((await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)).steps ?? []).length
+        stepCache = (await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)).steps ?? []
+        firstStep = stepCache.length
       } catch (err) {
         if (err.kind === 'antigravityNotRunning') throw err
         out({ type: 'turn.failed', error: { message: `Antigravity cannot carry this conversation on (${err.message}).`, kind: 'resume', resume: 'gone' } })
@@ -771,7 +825,7 @@ async function main() {
     }
     out({ type: 'thread.started', thread_id: cascadeId })
     // The round's own pictures go with its message, every round, as they do for Codex (a council's fresh screenshots).
-    const pictures = picturesOf()
+    const pictures = await picturesOf()
     const message = [opts.thread ? '' : instructions && `How you work in this conversation:\n${instructions}`, opts.thread ? '' : context, prompt, pictures.note, schema].filter(Boolean).join('\n\n')
     await call(hub, 'SendUserCascadeMessage', { cascadeId, items: [{ text: message }], ...(pictures.media.length ? { media: pictures.media } : {}), cascadeConfig: cascadeConfig() }, 120_000)
   } catch (err) {
@@ -803,7 +857,10 @@ async function main() {
     hub = again.hub
     if (hub.stop) process.on('exit', () => hub.stop())
     try {
-      await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)
+      // The new agent's own record of the conversation: steps it did not keep are shown again as they come.
+      const fresh = (await call(hub, 'GetCascadeTrajectorySteps', { cascadeId }, 30_000)).steps ?? []
+      stepCache = fresh
+      for (const i of [...shown.keys()]) if (i >= fresh.length) shown.delete(i)
       await call(hub, 'SendUserCascadeMessage', { cascadeId, items: [{ text: "Antigravity's agent restarted while you worked, which cut your turn short. Carry on with the task from where you left off: your earlier steps and edits are as you left them." }], cascadeConfig: cascadeConfig() }, 120_000)
     } catch {
       return false
@@ -814,13 +871,14 @@ async function main() {
   const waiting = (async () => {
     while (!idle && !stopping) {
       try {
-        const r = await call(hub, 'WaitForConversationFullyIdle', { conversationId: cascadeId, inactivityTimeoutSeconds: 600, stabilizationDurationSeconds: 2 }, 660_000)
+        const r = await call(hub, 'WaitForConversationFullyIdle', { conversationId: cascadeId, inactivityTimeoutSeconds: 240, stabilizationDurationSeconds: 2 }, 280_000)
         if (!r.timedOut) idle = true
       } catch (err) {
         if (err.kind === 'antigravityNotRunning') {
           // Its conversation is kept on disk, so a fresh agent can carry it on: twice at most.
           if (revived < 2 && (await revive())) continue
           lastError = "Antigravity's agent stopped during the run"
+          cutShort = true
           idle = true
         } else if (/agent state closed/i.test(String(err.message))) {
           // The turn ended before the wait began: its state is closed once it is done.
@@ -830,17 +888,62 @@ async function main() {
       }
     }
   })()
+  // A watchdog: a conversation that changes nothing for a long while has hung (an agent stuck after a tool
+  // error waits forever). Quiet with nothing running for QUIET_MS, or with a step running for RUNNING_QUIET_MS:
+  // the run ends with a reason, instead of hours of silence.
+  let quietSince = Date.now()
+  let lastLook = ''
+  let readOkAt = Date.now()
+  let readError = ''
   while (!idle && !stopping) {
-    await poll().catch(() => undefined)
+    const steps = await poll().catch(err => {
+      readError = err instanceof Error ? err.message : String(err)
+      return undefined
+    })
+    if (steps) readOkAt = Date.now()
+    else if (Date.now() - readOkAt > QUIET_MS) {
+      // Reachable but answering nothing usable (timeouts, server errors) for as long as a quiet run may last.
+      lastError = `Antigravity's agent stopped answering about this conversation for ${Math.round(QUIET_MS / 60_000)} minutes${readError ? ` (${readError})` : ''}`
+      cutShort = true
+      await call(hub, 'CancelCascadeInvocation', { cascadeId, killBackgroundTasks: true }, 15_000).catch(() => undefined)
+      break
+    }
+    if (steps) {
+      const tail = steps.slice(Math.max(firstStep, steps.length - 2))
+      const look = `${steps.length}|${tail.map(x => `${x.status}:${JSON.stringify(x).length}`).join('|')}`
+      if (look !== lastLook) {
+        lastLook = look
+        quietSince = Date.now()
+      } else {
+        const running = steps.slice(firstStep).some(x => !DONE.has(String(x.status)))
+        if (Date.now() - quietSince > (running ? RUNNING_QUIET_MS : QUIET_MS)) {
+          if (!running && (await settled().catch(() => false))) break
+          lastError = `Gemini went quiet: nothing changed in its conversation for ${Math.round((running ? RUNNING_QUIET_MS : QUIET_MS) / 60_000)} minutes${running ? ' while a step was still running' : ''}`
+          cutShort = true
+          await call(hub, 'CancelCascadeInvocation', { cascadeId, killBackgroundTasks: true }, 15_000).catch(() => undefined)
+          break
+        }
+      }
+    }
     await Promise.race([waiting, new Promise(done => setTimeout(done, 800))])
   }
+  idle = true
   if (stopping) return
+  finishing = true
   let steps = []
   try {
     steps = await poll()
   } catch {}
   turnDone = true
+  // A last read that failed falls back to what was read before.
+  if (!steps.length) steps = stepCache
   const usage = usageOf(steps, firstStep)
+  // The run was cut short (the watchdog, an agent that would not come back): a failure, never an earlier
+  // half-answer passed off as the result.
+  if (cutShort) {
+    out({ type: 'turn.failed', error: { message: lastError || 'Gemini did not finish.' }, usage })
+    return finish(3)
+  }
   // The answer: the last words Gemini gave without reaching for a tool, in this turn.
   const mine = steps.slice(firstStep)
   const last = [...mine].reverse().find(s => s.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' && String(bodyOf(s).modifiedResponse || bodyOf(s).response || '').trim() && !(bodyOf(s).toolCalls ?? []).length)

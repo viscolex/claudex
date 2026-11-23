@@ -506,9 +506,11 @@ export type CodexPrefs = {
   motion?: 'full' | 'calm' | 'still'
   /** Who new work goes to when nobody says: Codex (the default), Gemini, or both side by side where that works. */
   partner?: CodexPartner | 'both'
-  /** Gemini's model and effort, as Antigravity offers them (gemini-4-hydrogen, high). */
+  /** Gemini's model and effort, as Antigravity offers them (gemini-4-neon, high). */
   geminiModel?: string
   geminiEffort?: string
+  /** Which defaults the saved picks were made under: picks from before a change of default move to it once. */
+  defaults?: number
 }
 
 /** What Codex says about itself: its version, the account signed in, and the models it offers. */

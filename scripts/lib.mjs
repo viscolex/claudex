@@ -2,9 +2,9 @@
 // running commands, and the one JSON line each helper prints. The helpers run
 // the same on Windows and macOS; where the systems differ, each takes its own
 // built-in tools.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,7 +23,7 @@ export const VERSION = (() => {
 })()
 
 /** The Codex releases this version of Claudex was checked against (scripts/smoke.mjs says when the found one is newer). */
-export const TESTED = { from: '0.164', to: '0.169' }
+export const TESTED = { from: '0.164', to: '0.171' }
 
 /** The helper's flags, as the mod passes them: -Name value. */
 export function flags(argv = process.argv.slice(2)) {
@@ -56,13 +56,23 @@ const SENT_BYTES = 300 * 1024 * 1024
 export function pruneSent(now = Date.now()) {
   let files = []
   try {
-    files = readdirSync(SENT_DIR)
-      .filter(n => n.endsWith('.jpg'))
-      .map(n => {
-        const p = join(SENT_DIR, n)
-        const st = statSync(p)
-        return { p, at: st.mtimeMs, bytes: st.size }
-      })
+    for (const n of readdirSync(SENT_DIR)) {
+      if (!n.endsWith('.jpg')) continue
+      const p = join(SENT_DIR, n)
+      let st
+      try {
+        st = statSync(p)
+      } catch {
+        // Renamed or removed meanwhile (another bridge's copy landing): not ours to count.
+        continue
+      }
+      // A copy still being made, or left by a shrink that was killed: gone after an hour, never counted.
+      if (n.endsWith('.part.jpg')) {
+        if (now - st.mtimeMs > 3_600_000) rmSync(p, { force: true })
+        continue
+      }
+      files.push({ p, at: st.mtimeMs, bytes: st.size })
+    }
   } catch {
     return { removed: 0, kept: 0, bytes: 0 }
   }
@@ -89,7 +99,7 @@ export function pruneSent(now = Date.now()) {
  * OpenAI takes at most 512 MiB of pictures in one request: seven rounds of 5-8 MB screenshots went past it.
  * A picture that cannot be copied (another system, a format the tools do not read) goes as it is.
  */
-export function compactPictures(paths) {
+export async function compactPictures(paths) {
   const out = []
   for (const path of paths) {
     let size = 0
@@ -110,18 +120,23 @@ export function compactPictures(paths) {
     const copy = join(SENT_DIR, `${key}.jpg`)
     try {
       // A copy sent again counts as fresh, so the cleanup keeps what is in use.
-      if (existsSync(copy)) utimesSync(copy, new Date(), new Date())
+      if (wholeJpeg(copy)) utimesSync(copy, new Date(), new Date())
       else {
         mkdirSync(dirname(copy), { recursive: true })
+        // Made under a name of its own and moved into place whole: two bridges shrinking the same picture
+        // (a council of three) never send a half-written copy, and a killed shrink leaves no broken one.
+        const part = join(SENT_DIR, `${key}.${process.pid}.${Date.now()}.part.jpg`)
         if (windows) {
           const script = join(dirname(fileURLToPath(import.meta.url)), 'thumb.ps1')
-          const spec = Buffer.from(JSON.stringify([{ name: 'sent', out: copy, max: PICTURE_SIDE, quality: 88, budget: PICTURE_BUDGET, floor: 62, shrink: true }]), 'utf8').toString('base64')
-          run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-In', path, '-Spec', spec], { timeout: 60_000 })
+          const spec = Buffer.from(JSON.stringify([{ name: 'sent', out: part, max: PICTURE_SIDE, quality: 88, budget: PICTURE_BUDGET, floor: 62, shrink: true }]), 'utf8').toString('base64')
+          await runAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-In', path, '-Spec', spec], 60_000)
         } else {
-          run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '84', '-Z', String(PICTURE_SIDE), path, '--out', copy], { timeout: 60_000 })
+          await runAsync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '84', '-Z', String(PICTURE_SIDE), path, '--out', part], 60_000)
         }
+        if (wholeJpeg(part)) renameSync(part, copy)
+        else rmSync(part, { force: true })
       }
-      const bytes = statSync(copy).size
+      const bytes = wholeJpeg(copy) ? statSync(copy).size : 0
       if (bytes > 0 && bytes < size) {
         out.push({ path: copy, bytes, from: path })
         continue
@@ -131,6 +146,52 @@ export function compactPictures(paths) {
   }
   if (out.some(x => x.path !== x.from)) pruneSent()
   return out
+}
+
+/** Whether a file is a whole JPEG: its start and end markers both there. */
+function wholeJpeg(path) {
+  try {
+    const st = statSync(path)
+    if (st.size < 4) return false
+    const fd = openSync(path, 'r')
+    try {
+      const head = Buffer.alloc(2)
+      const tail = Buffer.alloc(2)
+      readSync(fd, head, 0, 2, 0)
+      readSync(fd, tail, 0, 2, st.size - 2)
+      return head[0] === 0xff && head[1] === 0xd8 && tail[0] === 0xff && tail[1] === 0xd9
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
+/** Runs a command without blocking: its exit code, or -1 when it would not start or ran out of time. */
+function runAsync(cmd, args, timeoutMs) {
+  return new Promise(resolve => {
+    let child
+    try {
+      child = spawn(cmd, args, { windowsHide: true, stdio: 'ignore' })
+    } catch {
+      return resolve(-1)
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+      resolve(-1)
+    }, timeoutMs)
+    child.on('error', () => {
+      clearTimeout(timer)
+      resolve(-1)
+    })
+    child.on('exit', code => {
+      clearTimeout(timer)
+      resolve(code ?? -1)
+    })
+  })
 }
 
 /** Whether a failure is a request over OpenAI's limit on pictures (a conversation that kept too many of them). */
@@ -199,7 +260,21 @@ export function findCodex() {
       if (existsSync(p)) return p
     }
   }
-  if (windows) return which('codex.exe') ?? which('codex')
+  if (windows) {
+    const found = which('codex.exe') ?? which('codex')
+    // npm installs a script (codex, codex.cmd) that cannot be started without a shell; the package's own
+    // codex.exe sits under its folder: that is the one to run.
+    if (found && !/\.exe$/i.test(found)) {
+      const vendor = join(dirname(found), 'node_modules', '@openai', 'codex', 'vendor')
+      try {
+        for (const triple of readdirSync(vendor)) {
+          const exe = join(vendor, triple, 'codex', 'codex.exe')
+          if (existsSync(exe)) return exe
+        }
+      } catch {}
+    }
+    return found
+  }
   const found = which('codex')
   if (found) return found
   for (const p of ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(home, '.local', 'bin', 'codex')]) {

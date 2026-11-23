@@ -7,8 +7,8 @@
 Reviews and second opinions, councils that score the work until it's ready, tasks in their own worktree, build loops, shared jobs and pictures:<br>
 Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, brought into Claude Code, live in the chat.
 
-[![version](https://img.shields.io/badge/version-3.0.4-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
-[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.169-8B93F8?style=flat-square)](#requirements)
+[![version](https://img.shields.io/badge/version-3.0.5-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
+[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.171-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
 [![Gemini](https://img.shields.io/badge/Gemini-through_Antigravity-38B6F5?style=flat-square)](#gemini-too)
@@ -48,7 +48,7 @@ side questions mid-run. With **both**, all three share the stage: one card, one 
 a pair (each side's answer a tap away), a joint review of three looks, a task each builds in its
 own worktree (Claude keeps the better), and one board for a council of three. Both, where it fits,
 is the default once Gemini is ready; pick who works, and each one's model and effort, right in the
-New panel, and your picks are saved (Gemini 4 Hydrogen, high, to start). Gemini has a companion of
+New panel, and your picks are saved (Gemini 4 Neon, high, to start). Gemini has a companion of
 its own on the stage: Gem.
 
 </td>
@@ -398,8 +398,8 @@ Stop Codex.
 | Needs | Details |
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
-| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.169 |
-| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity's agent 2.32 |
+| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.171 |
+| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity's agent 2.34 |
 | **Node.js** | 20 or newer |
 | **git** | Any recent version |
 

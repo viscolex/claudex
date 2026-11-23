@@ -25,6 +25,8 @@ export type TrioSide = {
 
 export type TrioStage = {
   tag: string
+  /** Who works on it, for the kicker: "Codex and Gemini", or "Claude, Codex and Gemini" when Claude looks too. */
+  who?: string
   title: string
   headline: string
   ref?: string
@@ -89,7 +91,7 @@ export function trioSvg(t: TrioStage, width_: number) {
   const x = 24
   const right = DW - 22
   const textW = right - x
-  const k = fitKicker(`${t.tag} · Codex and Gemini`, textW - 120)
+  const k = fitKicker(`${t.tag} · ${t.who ?? 'Codex and Gemini'}`, textW - 120)
   const kw = kickerWidth(k) + 10
   const line1 =
     kicker(x, 30, k, colour) +
@@ -162,7 +164,7 @@ export function trioRowSvg(t: TrioStage, width_: number) {
   const x = 132
   const right = DW - 16
   const textW = right - x
-  const k = fitKicker(`${t.tag} · both`, textW - 110)
+  const k = fitKicker(`${t.tag} · ${t.who === 'Claude, Codex and Gemini' ? 'all three' : 'both'}`, textW - 110)
   const kw = kickerWidth(k) + 10
   const line1 = kicker(x, 24, k, colour) + `<text x="${n1(x + kw)}" y="24" font-size="12" font-weight="560" fill="#fff" fill-opacity=".55">${escape(fit(t.title, room(textW - kw - 110, 12)))}</text>` + clockCorner(right, 24, { clock: t.clock, time: t.time, live, id })
   const say = (s: TrioSide) => (s.state === 'done' ? (s.stamp ?? 'answered') : s.state === 'failed' ? 'failed' : s.state === 'stopped' ? 'stopped' : s.state === 'queued' ? 'queued' : (s.doing ?? 'working'))

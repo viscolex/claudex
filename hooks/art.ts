@@ -1050,7 +1050,7 @@ export function shimmerSvg(w: number, h: number, state: 'active' | 'failed' | 'i
 // The band above the prompt: a live strip per running job, a slim line at rest
 
 /** Room on a strip's right end for the Buttons the band draws over it. */
-export const BAND_CONTROLS = 192
+export const BAND_CONTROLS = 232
 export const BAND_ROW_HEIGHT = 78
 
 export type BandRow = {

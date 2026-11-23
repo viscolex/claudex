@@ -33,7 +33,9 @@ async function call(hub, method, body = {}) {
 
 /** Where the app is installed, if it is. */
 function installed() {
-  const where = windows ? join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'Antigravity.exe') : '/Applications/Antigravity.app'
+  const where = windows
+    ? join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'Antigravity.exe')
+    : [join(home, 'Applications', 'Antigravity.app'), '/Applications/Antigravity.app'].find(p => existsSync(p)) ?? '/Applications/Antigravity.app'
   return existsSync(where)
 }
 

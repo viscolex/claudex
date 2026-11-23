@@ -213,7 +213,8 @@ function world(
             signedIn: true,
             plan: 'Pro',
             models: [
-              { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', isDefault: true },
+              { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true },
+              { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
               { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
             ],
             usage: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', label: 'Five Hour Limit Remaining', left: 0.8, resetsAt: 1791596681 }, { id: 'gemini-weekly', window: 'weekly', label: 'Weekly', left: 0.96, resetsAt: 1791596681 }] }] },
@@ -284,7 +285,7 @@ function world(
       geminiRuns++
       yield line({ type: 'bridge.started', pid: 5151, codex_pid: null })
       yield line({ type: 'partner.version', partner: 'gemini', version: '2.32.1' })
-      yield line({ type: 'thread.settings', model: 'Gemini 4 Hydrogen (High)', instructions: [] })
+      yield line({ type: 'thread.settings', model: 'Gemini 4 Neon (High)', instructions: [] })
       yield line({ type: 'thread.started', thread_id: argv.includes(' -Thread ') ? 'cascade-1' : `cascade-${geminiRuns}` })
       yield line({ type: 'turn.started' })
       yield line({ type: 'item.started', item: { id: 's2', type: 'step', verb: 'Read', text: 'src/cache.ts', file: 'C:\\repo\\src\\cache.ts' } })
@@ -2751,19 +2752,19 @@ test('Gemini reviews through Antigravity: its own bridge, model and name, read s
   const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-gem', request: 'Review the cache change.', title: 'Cache change', partner: 'gemini' } as never))
-  expect(asked).toContain('Asked Gemini (gemini-4-hydrogen, high reasoning)')
-  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Gemini (gemini-4-hydrogen, high reasoning) answered')); i++) {
+  expect(asked).toContain('Asked Gemini (gemini-4-neon, high reasoning)')
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes('Gemini (gemini-4-neon, high reasoning) answered')); i++) {
     await w.clock.settle()
     await w.clock.advance(1500)
   }
   const spawn = w.spawns.find(a => a.join(' ').includes('antigravity.mjs')) as readonly string[]
-  expect(spawn.join(' ')).toContain('-Model gemini-4-hydrogen -Effort high -Sandbox read-only')
+  expect(spawn.join(' ')).toContain('-Model gemini-4-neon -Effort high -Sandbox read-only')
   expect(spawn.join(' ')).toContain('reply.schema.json')
   expect(w.spawns.some(a => a.join(' ').includes('appserver.mjs'))).toBe(false)
   // Gemini is told who it is, and Claude hears back in Gemini's name, its finding as Gemini wrote it.
   expect(String(w.inputs.at(-1))).toContain('You are Gemini, giving an independent second opinion to Claude')
   const told = w.told.find(t => t.includes('answered conversation')) as string
-  expect(told).toContain('Gemini (gemini-4-hydrogen, high reasoning) answered conversation')
+  expect(told).toContain('Gemini (gemini-4-neon, high reasoning) answered conversation')
   expect(told).toContain('Listener never removed')
   expect(told).not.toContain('Codex (')
   // The card names Gemini, and shows the file it read.
@@ -2777,8 +2778,8 @@ test('both partners side by side: one conversation each, each told of the other,
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   w.gates.review?.open()
   const asked = said(await $.tool.call({ tool: ASK, tool_use_id: 'tu-both', request: 'Review the cache change.', title: 'Cache change', partner: 'both', wait: true } as never))
-  expect(asked).toContain('Asked both, side by side: Codex (GPT-6.1-Sol, high)')
-  expect(asked).toContain('and Gemini (Gemini 4 Hydrogen, high)')
+  expect(asked).toContain('Asked both, side by side: Codex GPT-6.1-Sol (high)')
+  expect(asked).toContain('and Gemini 4 Neon (high)')
   for (let i = 0; i < 8 && w.told.filter(t => t.includes('answered conversation')).length < 2; i++) {
     await w.clock.settle()
     await w.clock.advance(1500)
@@ -2787,7 +2788,7 @@ test('both partners side by side: one conversation each, each told of the other,
   expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs'))).toBe(true)
   const answers = w.told.filter(t => t.includes('answered conversation'))
   expect(answers.some(t => t.includes('Codex (gpt-6.1-sol'))).toBe(true)
-  expect(answers.some(t => t.includes('Gemini (gemini-4-hydrogen'))).toBe(true)
+  expect(answers.some(t => t.includes('Gemini (gemini-4-neon'))).toBe(true)
   // A build loop takes one partner: named both, it is refused; with both as the default, Codex takes it.
   expect(said(await $.tool.call({ tool: ASK, request: 'Loop it.', partner: 'both', loop: true } as never))).toContain('A build loop or a job takes one partner')
   const looped = said(await $.tool.call({ tool: ASK, request: 'Review my changes in a loop.', scope: 'session', loop: true } as never))
@@ -2835,14 +2836,14 @@ test('a Gemini model picks Gemini, a reply goes on in its own Antigravity conver
   await pane.select({ key: 'pref-partner', value: 'gemini' })
   await pane.unmount()
   const next = said(await $.tool.call({ tool: ASK, request: 'Review it.' } as never))
-  expect(next).toContain('Asked Gemini (gemini-4-hydrogen, high reasoning)')
+  expect(next).toContain('Asked Gemini (gemini-4-neon, high reasoning)')
 })
 
 test('a council sits Claude with Gemini: its rounds run through Antigravity and the reveal names Gemini', { timeoutMs: 30_000 }, async ($, on) => {
   const w = world(on, { antigravity: 'running' })
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'gemini' } as never))
-  expect(started).toContain('you and Gemini (gemini-4-hydrogen, high reasoning)')
+  expect(started).toContain('you and Gemini (gemini-4-neon, high reasoning)')
   const id = started.match(/Council (\w{4}) sits/)?.[1] as string
   for (let i = 0; i < 6 && !w.told.some(t => t.includes('Gemini has scored')); i++) {
     await w.clock.settle()
@@ -2850,7 +2851,7 @@ test('a council sits Claude with Gemini: its rounds run through Antigravity and 
   }
   expect(w.spawns.find(a => a.join(' ').includes('antigravity.mjs'))?.join(' ')).toContain('council.schema.json')
   const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: id, score: 8.8, summary: 'Close.' } as never))
-  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toContain('Gemini (gemini-4-neon): 8.5/10')
   expect(reveal).toContain("Gemini's findings:")
 })
 
@@ -2859,7 +2860,7 @@ test('both build a task side by side, each in its own worktree, and each version
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   const asked = said(await $.tool.call({ tool: TASK, tool_use_id: 'tu-bake', request: 'Add retry to the fetch helper.', partner: 'both' } as never))
   expect(asked).toContain('Both are building it, side by side')
-  expect(asked).toMatch(/Codex \(GPT-6\.1-Sol, high\) as task \w{4}, and Gemini \(Gemini 4 Hydrogen, high\) as task \w{4}/)
+  expect(asked).toMatch(/Codex GPT-6\.1-Sol \(high\) as task \w{4}, and Gemini 4 Neon \(high\) as task \w{4}/)
   w.gates.task?.open()
   const finished = () => w.told.join('\n\n').split('finished task').length - 1
   for (let i = 0; i < 10 && finished() < 2; i++) {
@@ -2870,7 +2871,7 @@ test('both build a task side by side, each in its own worktree, and each version
   expect(w.spawns.some(a => a.join(' ').includes('antigravity.mjs') && a.join(' ').includes('-Sandbox workspace-write'))).toBe(true)
   expect(finished()).toBe(2)
   const versions = w.told.join('\n\n')
-  expect(versions).toContain('Gemini (gemini-4-hydrogen, high reasoning) finished task')
+  expect(versions).toContain('Gemini (gemini-4-neon, high reasoning) finished task')
   // The one that lands last knows the other is in: compare, keep the better.
   expect(versions).toContain('Both built it, side by side')
   expect(versions).toContain('Compare the two patches')
@@ -2907,7 +2908,7 @@ test('a council of three: two councils side by side, Claude scores once into bot
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   w.gates.review?.open()
   const started = said(await $.tool.call({ tool: COUNCIL, action: 'start', request: 'Rate-limit the public API.', partner: 'both', target: 9 } as never))
-  expect(started).toContain('A council of three sits: you, Codex (GPT-6.1-Sol, high) and Gemini (Gemini 4 Hydrogen, high)')
+  expect(started).toContain('A council of three sits: you, Codex GPT-6.1-Sol (high) and Gemini 4 Neon (high)')
   const codexId = started.match(/Codex's (\w{4})/)?.[1] as string
   const geminiId = started.match(/Gemini's (\w{4})/)?.[1] as string
   for (let i = 0; i < 6; i++) {
@@ -2916,7 +2917,7 @@ test('a council of three: two councils side by side, Claude scores once into bot
   }
   const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: codexId, score: 8.8, summary: 'Close.' } as never))
   expect(reveal).toContain(`Your seat went into Gemini's council beside it, ${geminiId}, too`)
-  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toContain('Gemini (gemini-4-neon): 8.5/10')
   expect(reveal).toContain('This is one of two councils side by side')
   // Ending one ends both.
   await $.tool.call({ tool: COUNCIL, action: 'end', council: codexId, reason: 'Enough for today.' } as never)
@@ -2955,7 +2956,7 @@ test('the New panel picks who, model and effort: saved for next time, and a revi
   // The pair's own page first: the three on one stage, then one side at a time.
   expect(String((await pane.find({ key: 'pair-side-codex' }))?.props?.label)).toMatch(/^Codex's side/)
   await pane.press({ key: 'pair-side-gemini' })
-  expect(await pane.find({ type: 'Text', text: /^Gemini · / })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /^Gemini [^·]+ · / })).toBeDefined()
   await pane.press({ key: 'back' })
   const rows = (await pane.findAll({})).filter(x => String(x.key).startsWith('thread-open-'))
   expect(rows.length).toBe(1)
@@ -2963,8 +2964,8 @@ test('the New panel picks who, model and effort: saved for next time, and a revi
 
   // The picks stand: the next review from Claude goes to both, each with its own picks.
   const next = said(await $.tool.call({ tool: ASK, request: 'Review it again.' } as never))
-  expect(next).toContain('Codex (GPT-6.1-Sol, medium)')
-  expect(next).toContain('Gemini (Gemini 4 Argon, low)')
+  expect(next).toContain('Codex GPT-6.1-Sol (medium)')
+  expect(next).toContain('Gemini 4 Argon (low)')
 
   // A council from the pane, with both: a council of three, and Claude is told so.
   const again = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
@@ -3099,7 +3100,7 @@ test('a council of three keeps both partners\' scores when their writes keep col
   const reveal = said(await $.tool.call({ tool: COUNCIL, action: 'score', council: codexId, score: 8.8, summary: 'Close.' } as never))
   expect(reveal).not.toContain('did not score')
   expect(reveal).not.toContain('written by another')
-  expect(reveal).toContain('Gemini (gemini-4-hydrogen): 8.5/10')
+  expect(reveal).toContain('Gemini (gemini-4-neon): 8.5/10')
   expect(reveal).toMatch(/Codex \(gpt-6\.1-sol\): \d+(\.\d)?\/10/)
 })
 
@@ -3258,4 +3259,63 @@ test('news a restart lost on its way to Claude goes again: a failed Gemini task 
   const count = w.told.filter(t => t.includes('[claudex result 9CQC]')).length
   await w.clock.advance(5000)
   expect(w.told.filter(t => t.includes('[claudex result 9CQC]')).length).toBe(count)
+})
+
+test("Gemini's default is Gemini 4 Neon, high: saved picks that were the old default move to it once, later picks stay", { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running', store: { prefs: { model: 'gpt-6.1-sol', effort: 'high', lens: 'general', aspect: 'square', geminiModel: 'gemini-4-hydrogen', geminiEffort: 'high', partner: 'gemini' } } })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  const asked = said(await $.tool.call({ tool: ASK, request: 'Review it.' } as never))
+  expect(asked).toContain('Asked Gemini (gemini-4-neon, high reasoning)')
+  // A pick made after the move stands: the pane's choice is saved with the new defaults' mark.
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.press({ key: 'board-more' })
+  await pane.select({ key: 'pref-gemini-effort', value: 'medium' })
+  await pane.unmount()
+  expect(said(await $.tool.call({ tool: ASK, request: 'Review it again.' } as never))).toContain('Asked Gemini (gemini-4-neon, medium reasoning)')
+})
+
+test('Claude runs a failed round again itself: its result tells it how, the retry runs once more in the background', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { failAfter: true })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  w.gates.review?.open()
+  const asked = said(await $.tool.call({ tool: ASK, request: 'Review the cache change.', title: 'Cache change', wait: true } as never))
+  const id = asked.match(/conversation (\w{4})/)?.[1] as string
+  // The failure says to retry, once, with the tool: not to wait for the person.
+  expect(asked).toContain('did not answer')
+  expect(asked).toContain(`reply_to "${id}", retry: true`)
+  const spawned = w.spawns.length
+  const again = said(await $.tool.call({ tool: ASK, request: 'again', reply_to: id, retry: true } as never))
+  expect(again).toContain('runs again')
+  await w.clock.settle()
+  expect(w.spawns.length).toBe(spawned + 1)
+  // Its result comes as a message, though the first call waited.
+  for (let i = 0; i < 6 && !w.told.some(t => t.includes(`[claudex result ${id}]`)); i++) {
+    await w.clock.settle()
+    await w.clock.advance(1500)
+  }
+  expect(w.told.some(t => t.includes(`[claudex result ${id}]`))).toBe(true)
+  // A round that did not fail has nothing to run again.
+  const done = said(await $.tool.call({ tool: ASK, request: 'Another look.', title: 'Other', wait: true } as never))
+  const other = done.match(/conversation (\w{4})/)?.[1] as string
+  if (!done.includes('did not answer')) expect(said(await $.tool.call({ tool: ASK, request: 'again', reply_to: other, retry: true } as never))).toContain('nothing to run again')
+})
+
+test('a three-way joint review reads as three on the band: no message to a sealed look, and its words name all three', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running' })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await $.tool.call({ tool: ASK, kind: 'joint', partner: 'both', request: 'Review the whole app.', title: 'Whole app' } as never)
+  await w.clock.settle()
+  const band = await $.ui.mount({
+    plugin: 'claudex',
+    surface: 'desktop',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+  })
+  const keys = (await band.findAll({})).map(x => String(x.key ?? ''))
+  expect(keys.some(k => k.startsWith('band-tell-'))).toBe(false)
+  const strip = (await band.findAll({ type: 'Svg' })).find(x => String(x.props?.alt).includes('Whole app'))
+  expect(String(strip?.props?.alt)).toMatch(/All three reviewing|Claude and Codex still reviewing · Gemini is in, sealed/)
+  expect(String(strip?.props?.source)).toContain('CLAUDE, CODEX AND GEMINI')
+  await band.unmount()
 })

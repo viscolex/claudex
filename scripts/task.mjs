@@ -4,8 +4,8 @@
 // Then the main checkout's installed dependencies are linked in (see linkDeps)
 // and the project's own checks are listed, so Codex can verify its work.
 // Prints one JSON line.
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative } from 'node:path'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { flags, git, home, linkDeps, print, unlinkDeps } from './lib.mjs'
 
 /** The project's own checks, as commands Codex can run: package.json scripts first, then other toolchains'. */
@@ -37,28 +37,40 @@ const NAMED_TOTAL_MAX = 500 * 1024 * 1024
  * the changes leaves out. Within the repository only; dependencies and .git never; bounded in size.
  */
 function copyNamed(repo, worktree, names) {
-  const out = { copied: 0, bytes: 0, skipped: [] }
+  const out = { copied: 0, bytes: 0, skipped: [], more: 0 }
+  const skip = rel => (out.skipped.length < 40 ? out.skipped.push(rel) : out.more++)
   const visit = (from, to, rel) => {
     let stat
     try {
-      stat = statSync(from)
+      // Links are not followed: a junction loop or a link out of the repository would run away.
+      stat = lstatSync(from)
     } catch {
       return
     }
+    if (stat.isSymbolicLink()) return
     if (stat.isDirectory()) {
-      if (SKIP_DIRS.has(rel.split(/[\/]/).pop())) return
-      for (const name of readdirSync(from)) visit(join(from, name), join(to, name), join(rel, name))
+      if (SKIP_DIRS.has(basename(from))) return
+      let names = []
+      try {
+        names = readdirSync(from)
+      } catch {
+        return skip(rel)
+      }
+      for (const name of names) visit(join(from, name), join(to, name), join(rel, name))
       return
     }
     if (!stat.isFile() || existsSync(to)) return
-    if (stat.size > NAMED_FILE_MAX || out.bytes + stat.size > NAMED_TOTAL_MAX) {
-      out.skipped.push(rel)
-      return
+    // Past the cap, the rest is only counted: no list of tens of thousands.
+    if (stat.size > NAMED_FILE_MAX || out.bytes + stat.size > NAMED_TOTAL_MAX) return skip(rel)
+    try {
+      mkdirSync(dirname(to), { recursive: true })
+      copyFileSync(from, to)
+      out.copied++
+      out.bytes += stat.size
+    } catch {
+      // A file another program holds (EBUSY) is left out, not the whole task.
+      skip(rel)
     }
-    mkdirSync(dirname(to), { recursive: true })
-    copyFileSync(from, to)
-    out.copied++
-    out.bytes += stat.size
   }
   for (const name of names) {
     const from = isAbsolute(name) ? name : join(repo, name)
@@ -69,19 +81,27 @@ function copyNamed(repo, worktree, names) {
   return out
 }
 
-const { repo, id, files } = flags()
+const { repo: asked, id, files } = flags()
+let worktree = ''
+let repo = asked
 try {
-  if (!repo || !id) throw new Error('usage: node task.mjs -Repo <repo> -Id <id>')
+  if (!asked || !id) throw new Error('usage: node task.mjs -Repo <repo> -Id <id>')
+  // The repository's root, even when the chat works in a folder inside it: the worktree is the whole repository.
+  repo = git(['-C', asked, 'rev-parse', '--show-toplevel']).trim().split(/\r?\n/).pop() || asked
   // Not under the app's own data folders: Windows redirects a Store app's
   // writes there, so other programs would not find the worktree at its path.
   const base = join(home, '.claude', 'claudex')
-  const worktree = join(base, 'worktrees', id)
+  worktree = join(base, 'worktrees', id)
   const patches = join(base, 'patches')
   mkdirSync(patches, { recursive: true })
   if (existsSync(worktree)) {
     unlinkDeps(worktree)
     rmSync(worktree, { recursive: true, force: true })
   }
+  // A worktree of this id git still has on its books (its folder gone): forgotten, so it can be made again.
+  try {
+    git(['-C', repo, 'worktree', 'prune'])
+  } catch {}
 
   git(['-C', repo, 'worktree', 'add', '--detach', worktree, 'HEAD'])
 
@@ -123,5 +143,21 @@ try {
   const linked = linkDeps(repo, worktree)
   print({ ok: true, worktree, base: head, patch: join(patches, `${id}.patch`), carried: copied, named: brought, linked, checks: checksOf(repo) })
 } catch (err) {
-  print({ ok: false, error: err instanceof Error ? err.message : String(err) })
+  // Nothing half-made is left behind, but only once its dependency links are undone: removing it through a live
+  // link into the main checkout's node_modules would delete the user's own packages. If they cannot be undone,
+  // the half-made worktree stays and the error says so.
+  let left = ''
+  if (worktree && existsSync(worktree)) {
+    try {
+      unlinkDeps(worktree)
+      try {
+        git(['-C', repo, 'worktree', 'remove', '--force', worktree])
+      } catch {
+        rmSync(worktree, { recursive: true, force: true })
+      }
+    } catch (unlinkErr) {
+      left = ` The half-made worktree at ${worktree} was kept: its dependency links could not be undone (${unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr)}).`
+    }
+  }
+  print({ ok: false, error: `${err instanceof Error ? err.message : String(err)}${left}` })
 }

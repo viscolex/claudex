@@ -36,8 +36,15 @@ function finish(result) {
   setTimeout(() => process.exit(0), 50)
 }
 
-const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+let child
 const timer = setTimeout(() => finish({ ok: false, error: 'Codex did not answer within 20 s' }), 20_000)
+try {
+  child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+} catch (err) {
+  finish({ ok: false, error: err instanceof Error ? err.message : String(err) })
+}
+if (!child) await new Promise(() => undefined)
+child.stdout.setEncoding('utf8')
 const send = message => child.stdin.write(`${JSON.stringify(message)}\n`)
 
 /** Micro-units (credits or dollars) as plain numbers; Codex sends them as integers. */

@@ -298,6 +298,8 @@ export type Stage = {
   /** Findings land one by one rather than the newest alone. */
   landing?: boolean
   party?: boolean
+  /** Where the trail of steps ends on the right (someone else stands between it and Codex): by default just left of Codex. */
+  trailEnd?: number
   verdictColour?: string
   /** What they say as it lands: Codex first, then Claude. */
   banter?: Banter
@@ -412,7 +414,7 @@ function stage(s: Stage, x0: number, x1: number, floor: number, id: string) {
   if (beads.length && !s.waiting) {
     const ch = 20
     const top = floor - ch - 3
-    const startX = rx - 44
+    const startX = Math.min(rx - 44, s.trailEnd ?? Infinity)
     const endX = claudeEnd
     const chips: { b: Bead; x: number; w: number; text: string }[] = []
     let at = startX
@@ -820,6 +822,8 @@ export function paneHeroSvg(h: PaneHero, width_: number) {
       banter: h.banter,
       party: h.party,
       verdictColour: D.good,
+      // Gem stands left of Codex: the steps end before it.
+      ...(h.gem ? { trailEnd: W - 10 - 36 - 70 - 44 } : {}),
     },
     10,
     W - 10,
