@@ -156,6 +156,8 @@ export const minute = atom({ plugin: 'claudex', key: 'minute' } as const, 0)
 export const host = {
   cwd: '',
   codex: undefined as string | undefined,
+  /** Node as the engine can start it, once found (see ensureNode): '' until then. */
+  node: '',
   claudeModel: 'Claude',
   defaults: { model: 'gpt-6.1-sol', effort: 'high' },
   turnRunning: false,
@@ -306,6 +308,59 @@ export function fileName(path: string) {
 // ---------------------------------------------------------------------------
 // Host
 
+/** Asks the person's shell where Node is: a login shell first, then an interactive one. */
+const NODE_ASKED = [
+  ['/bin/zsh', '-lc', 'command -v node'],
+  ['/bin/zsh', '-ilc', 'command -v node'],
+  ['/bin/bash', '-lc', 'command -v node'],
+]
+
+/**
+ * Node, as the engine can start it. The engine starts a command with its own PATH and no shell. A Mac app's
+ * PATH is the system's short one (/usr/bin:/bin:/usr/sbin:/sbin), which holds no Node however it was
+ * installed (Homebrew, the installer, nvm), so in the desktop app a bare `node` does not start. There the
+ * person's own shell is asked where theirs is (a login shell reads the PATH Homebrew and the installer set;
+ * an interactive one also reads what nvm, fnm, asdf and mise add in .zshrc), then the usual places are
+ * tried. A Windows app gets the person's PATH, so nothing is looked up there. Found once a session.
+ */
+export async function ensureNode($: Engine) {
+  if (host.node) return host.node
+  // Before the session has said which system this is, or on Windows: by name, as ever.
+  if (!host.home) return 'node'
+  if (host.windows) return (host.node = 'node')
+  // One lookup at a time: helpers that start while it runs share its answer.
+  lookingForNode ??= lookForNode($).finally(() => {
+    lookingForNode = undefined
+  })
+  return lookingForNode
+}
+let lookingForNode: Promise<string> | undefined
+
+/** ensureNode's lookup on a Mac (or another Unix): the path found, kept in host.node, or the bare name when there is none. */
+async function lookForNode($: Engine) {
+  const ran = async (argv: string[]) => {
+    try {
+      return await $.process.run(argv, { timeoutMs: 10_000 })
+    } catch {
+      return undefined
+    }
+  }
+  if ((await ran(['node', '--version']))?.exitCode === 0) return (host.node = 'node')
+  for (const argv of NODE_ASKED) {
+    const asked = await ran(argv)
+    // Its last line: a shell's start-up files may print before it.
+    const found = asked?.stdout.trim().split('\n').pop()?.trim()
+    if (asked?.exitCode === 0 && found?.startsWith('/')) return (host.node = found)
+  }
+  for (const place of ['/opt/homebrew/bin/node', '/usr/local/bin/node']) {
+    try {
+      if (await $.fs.exists(place)) return (host.node = place)
+    } catch {}
+  }
+  // Not found: by name, so the failure says what was tried, and the next call looks again.
+  return 'node'
+}
+
 /**
  * Runs one of the mod's helpers (scripts/*.mjs, the same on Windows and a Mac)
  * and reads its JSON line, a failure it reports included.
@@ -313,7 +368,7 @@ export function fileName(path: string) {
 export async function helper($: Engine, script: string, args: string[] = [], timeoutMs = 120_000) {
   let ran: Awaited<ReturnType<Engine['process']['run']>>
   try {
-    ran = await $.process.run(['node', joinPath($.plugin.root, 'scripts', script), ...args], { timeoutMs })
+    ran = await $.process.run([await ensureNode($), joinPath($.plugin.root, 'scripts', script), ...args], { timeoutMs })
   } catch (err) {
     throw new Error(`Node.js is needed for this and was not found: ${message(err)}`)
   }
@@ -329,7 +384,7 @@ export async function helper($: Engine, script: string, args: string[] = [], tim
 export async function nodeScript($: Engine, script: string, args: string[], timeoutMs = 120_000) {
   let ran: Awaited<ReturnType<Engine['process']['run']>>
   try {
-    ran = await $.process.run(['node', joinPath($.plugin.root, 'scripts', script), ...args], { timeoutMs })
+    ran = await $.process.run([await ensureNode($), joinPath($.plugin.root, 'scripts', script), ...args], { timeoutMs })
   } catch (err) {
     throw new Error(`Node.js is needed for this and was not found: ${message(err)}`)
   }
@@ -406,7 +461,7 @@ type Probe = {
 async function probeCodex($: Engine, codex: string): Promise<Probe> {
   let ran: Awaited<ReturnType<typeof $.process.run>>
   try {
-    ran = await $.process.run(['node', joinPath($.plugin.root, 'scripts', 'codex-probe.mjs'), codex], { timeoutMs: 40_000 })
+    ran = await $.process.run([await ensureNode($), joinPath($.plugin.root, 'scripts', 'codex-probe.mjs'), codex], { timeoutMs: 40_000 })
   } catch (err) {
     return { ok: false, stage: 'node', error: `Node.js is needed for this and was not found: ${message(err)}` }
   }
@@ -857,7 +912,8 @@ const END_WAIT_MS = 5000
 export async function runCodex($: Engine, key: string, argv: string[], cwd: string, input: string, on: CodexEvents): Promise<CodexOutcome> {
   const outcome: CodexOutcome = { stderr: '', cancelled: false }
   try {
-    const stream = $.process.spawn({ argv, cwd, input })
+    // Every run is one of the mod's Node scripts: Node by the path the engine can start (see ensureNode).
+    const stream = $.process.spawn({ argv: argv[0] === 'node' ? [await ensureNode($), ...argv.slice(1)] : argv, cwd, input })
     running.set(key, stream)
     let stop = new Promise<'stop'>(resolve => stoppers.set(key, () => resolve('stop')))
     let buffer = ''
@@ -14844,6 +14900,8 @@ export const register: Register = (on, options) => {
     host.home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
     host.windows = (await $.env.get('OS')) === 'Windows_NT' || /^[A-Za-z]:[\\/]/.test(host.home)
     host.mac = !host.windows && host.home.startsWith('/Users/')
+    // Node is looked for again each session: which system this is decides how (see ensureNode).
+    host.node = ''
 
     await migrateFromCodex($)
     // History: the store's rounds from before chats had files of their own; then every chat's file.

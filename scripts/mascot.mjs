@@ -11,6 +11,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { codexApp } from './lib.mjs'
 import { shrink } from './pixels.mjs'
 import { encodePng } from './png.mjs'
 import { decodeLosslessWebp } from './webp-lossless.mjs'
@@ -70,9 +71,11 @@ function fromAsar(asar, pattern) {
 
 try {
   if (!codex || !out) throw new Error('usage: node mascot.mjs <codex.exe> <project dir> <out dir>')
-  // The app's resources hold both the CLI and the art (Windows: app\resources;
-  // a Mac: Codex.app/Contents/Resources); a CLI installed on its own has no art.
-  const asar = [join(dirname(codex), 'app.asar'), join(dirname(dirname(codex)), 'app.asar'), '/Applications/Codex.app/Contents/Resources/app.asar'].find(p => existsSync(p))
+  // The app's resources hold both the CLI and the art (Windows: app\resources; a Mac: the app's
+  // Contents/Resources, with the CLI beside the art or up to two folders down, in codex-cli/bin).
+  // A CLI installed on its own has no art beside it: the installed app's is taken then.
+  const beside = [dirname(codex), dirname(dirname(codex)), dirname(dirname(dirname(codex)))]
+  const asar = beside.map(dir => join(dir, 'app.asar')).find(p => existsSync(p)) ?? [codexApp()].filter(Boolean).map(dir => join(dir, 'app.asar')).find(p => existsSync(p))
   if (!asar) throw new Error('The Codex app (with its companion art) was not found next to the Codex CLI')
   const sheet = fromAsar(asar, /(^|\/)codex-spritesheet[^/]*\.webp$/)
   if (!sheet) throw new Error('No Codex companion sprite sheet in this Codex app')

@@ -85,7 +85,7 @@ It checks, against your real Codex, that it starts, that you are signed in, your
 
 ## If something's off
 
-- **"Node.js is needed"**: install Node. On a Mac, Node installed through `nvm` may not be visible to apps; Homebrew's is.
+- **"Node.js is needed"**: install Node. On a Mac the desktop app does not see your shell's PATH, so Claudex asks your shell (zsh, then bash) where `node` is, then looks in Homebrew's folders; if yours is somewhere a new terminal does not find it, link it into `/usr/local/bin`.
 - **"The Codex app was not found"**: install the Codex app, or the CLI on PATH, and sign in.
 - **"Codex could not be reached (start): …"**: the Codex binary would not start. On a Mac, open the Codex app once so macOS lets its CLI run; then run `node scripts/smoke.mjs` to see what fails.
 - **Two Codex lines above the prompt**: both the old mod and Claudex are loaded; point `CLAUDE_CODE_PLUGIN_DIRS` at `claudex` only.
