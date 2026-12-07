@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { CONSULTS_BUDGET, asideAnswer, clampScore, councilState, fitBudget, listSize } from '../hooks/register'
+import { CONSULTS_BUDGET, asideAnswer, bucketName, clampScore, councilState, fitBudget, listSize } from '../hooks/register'
 import type { CodexConsult } from '../types'
 
 const ASK = 'mcp__claudex__ask'
@@ -126,6 +126,8 @@ function world(
     antigravity?: 'running' | 'closed' | 'signedOut' | 'missing'
     /** Gemini's runs wait for the gemini gate. */
     holdGemini?: boolean
+    /** Mid-run, Gemini asks to read a file outside the project, and answers a side question while it waits. */
+    geminiAsks?: boolean
   } = {},
 ) {
   const clock = mock.clock(on, { now: 1_760_000_000_000 })
@@ -290,6 +292,15 @@ function world(
       yield line({ type: 'turn.started' })
       yield line({ type: 'item.started', item: { id: 's2', type: 'step', verb: 'Read', text: 'src/cache.ts', file: 'C:\\repo\\src\\cache.ts' } })
       yield line({ type: 'item.completed', item: { id: 's2', type: 'step', verb: 'Read', text: 'src/cache.ts', file: 'C:\\repo\\src\\cache.ts' } })
+      if (opts.geminiAsks) {
+        yield line({ type: 'permit', call_id: 'permit-g1', kind: 'access', title: 'Gemini wants to read ~/films/library/README.md', message: 'It is outside the project, and the request does not name it.', persist: ['session'], folder: '~/films/library' })
+        yield line({ type: 'partner.alive', quiet_ms: 200_000 })
+        await gates['inbox-aside']?.wait
+        yield line({ type: 'aside.answered', id: inbox.find(x => x.type === 'aside')?.id, text: 'I read the cache and wait for a permission.' })
+        await gates['inbox-permit']?.wait
+        const answer = inbox.find(x => x.type === 'permit') as Record<string, any>
+        yield line({ type: 'permit.settled', call_id: 'permit-g1', allow: answer.allow === true, ...(answer.persist ? { persist: answer.persist } : {}), timeout: false })
+      }
       await gates.gemini?.wait
       const text = argv.includes('council.schema.json')
         ? JSON.stringify({ score: 8.5, summary: 'Solid; one gap left.', gap: 'Cover the reset.', findings: [], parked: [], responses: [] })
@@ -3319,3 +3330,147 @@ test('a three-way joint review reads as three on the band: no message to a seale
   expect(String(strip?.props?.source)).toContain('CLAUDE, CODEX AND GEMINI')
   await band.unmount()
 })
+
+test('Gemini asks the person before it reads outside the project: the file or its whole folder; a side question meanwhile says it is held up', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running', geminiAsks: true, holdGemini: true })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  const asked = said(
+    await $.tool.call({ tool: ASK, tool_use_id: 'tu-gem-ask', request: 'Compare our styles with C:\\films\\styles.', context: 'The plan is D:\\plans\\film.md.', evidence: 'at load (C:\\elsewhere\\x.js:3)', title: 'Styles', partner: 'gemini', kind: 'question' } as never),
+  )
+  const id = asked.match(/conversation (\w{4})/)?.[1] as string
+  for (let i = 0; i < 3; i++) {
+    await w.clock.settle()
+    await w.clock.advance(300)
+  }
+  // It may ask: the person for permission, Claude a question. The asker's own words say what is open; evidence does not.
+  expect(w.spawns.at(-1)).toContain('-PermitWait')
+  expect(w.spawns.at(-1)).toContain('-Ask')
+  const sent = JSON.parse(String(w.inputs.at(-1))) as { named: string; reads?: string[] }
+  expect(sent.named).toContain('C:\\films\\styles')
+  expect(sent.named).toContain('D:\\plans\\film.md')
+  expect(sent.named).not.toContain('elsewhere')
+  expect(sent.reads).toBeUndefined()
+
+  const live = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...card('tu-gem-ask', ASK, true) })
+  expect(await live.find({ type: 'Text', text: /Gemini asks you/ })).toBeDefined()
+  const folder = (await live.findAll({})).find((x: any) => /-permit-.*-session$/.test(String(x.key ?? '')))
+  expect(String(folder?.props?.label)).toBe('Allow all of library')
+  const band = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} } } as never)
+  expect((await band.findAll({})).some((x: any) => /^band-permit-session-/.test(String(x.key ?? '')))).toBe(true)
+  const strip = (await band.findAll({ type: 'Svg' })).map(x => String(x.props?.source)).join('')
+  expect(strip).toContain('Allow the file, its whole folder, or deny')
+  expect(strip).not.toContain('Codex waits for you')
+  await band.unmount()
+
+  // A side question is answered in Gemini's name, with where the run really stands.
+  const peek = said(await $.tool.call({ tool: PEEK, question: 'How is it going?' } as never))
+  expect(peek).toContain(`Gemini on ${id}, from its work so far`)
+  expect(peek).toContain("held up: it waits for the user's OK (Gemini wants to read ~/films/library/README.md)")
+
+  await live.press({ key: String(folder?.key) })
+  expect(w.inbox.find(x => x.type === 'permit')).toMatchObject({ call: 'permit-g1', allow: true, persist: 'session' })
+  await live.unmount()
+  for (let i = 0; i < 4; i++) {
+    await w.clock.settle()
+    await w.clock.advance(300)
+  }
+  const after = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', ...card('tu-gem-ask', ASK, true) })
+  expect(await after.find({ type: 'Text', text: /you allowed all of ~\/films\/library for this conversation/ })).toBeDefined()
+  await after.unmount()
+  w.gates.gemini?.open()
+  await w.clock.settle()
+})
+
+test("a task's Gemini may read the repository its worktree was made from", { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running' })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await $.tool.call({ tool: TASK, request: 'Add a reduced-motion path.', title: 'Reduced motion', partner: 'gemini', files: ['src/app.ts', 'D:\\notes\\motion.md'] } as never)
+  for (let i = 0; i < 4 && !w.inputs.length; i++) {
+    await w.clock.settle()
+    await w.clock.advance(500)
+  }
+  const sent = JSON.parse(String(w.inputs.at(-1))) as { reads?: string[]; named: string }
+  expect(sent.reads).toEqual(['C:\\repo'])
+  // A file it is pointed to outside the project is open too.
+  expect(sent.named).toContain('D:\\notes\\motion.md')
+  expect(sent.named).not.toContain('src/app.ts')
+})
+
+test('a saved Gemini model Antigravity no longer offers gives way to the default, and stays saved for when it is back', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'running', store: { prefs: { model: 'gpt-6.1-sol', effort: 'high', lens: 'general', aspect: 'square', geminiModel: 'gemini-4-xenon', geminiEffort: 'medium', partner: 'gemini', defaults: 2 } } })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  // The first look at Antigravity says which models there are.
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await w.clock.settle()
+  expect(said(await $.tool.call({ tool: ASK, request: 'Review it.' } as never))).toContain('Asked Gemini (gemini-4-neon, medium reasoning)')
+  await pane.unmount()
+})
+
+test('a start whose partner is not there keeps what was typed', { timeoutMs: 30_000 }, async ($, on) => {
+  const w = world(on, { antigravity: 'signedOut', store: { prefs: { model: 'gpt-6.1-sol', effort: 'high', lens: 'general', aspect: 'square', partner: 'gemini', defaults: 2 } } })
+  await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
+  await w.clock.settle()
+  const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+  await pane.press({ key: 'new-New' })
+  await pane.press({ key: 'start-pick-question' })
+  await pane.input({ key: 'confirm-input-question', text: 'What does the cache key include, and why?' })
+  await pane.press({ key: 'confirm-go' })
+  await w.clock.settle()
+  expect(w.spawns.length).toBe(0)
+  expect(String((await pane.find({ key: 'confirm-input-question' }))?.props?.value)).toBe('What does the cache key include, and why?')
+  await pane.unmount()
+})
+
+test("a quota window is named by what it covers, whichever model has one of its own", () => {
+  expect(bucketName({ id: 'gemini-weekly', window: 'weekly' })).toBe('week')
+  expect(bucketName({ id: 'gemini-5h', window: '5h' }, true)).toBe('5 hours')
+  expect(bucketName({ id: 'gemini-argon-weekly', window: 'weekly' })).toBe('Argon week')
+})
+
+for (const [what, start] of [
+  ['a pair', { tool: ASK, tool_use_id: 'tu-pair-ok', request: 'Pick the film style.', title: 'Film style', partner: 'both' }],
+  ['a council of three', { tool: COUNCIL, tool_use_id: 'tu-pair-ok', action: 'start', request: 'Pick the film style.', title: 'Film style', partner: 'both', target: 9 }],
+] as const) {
+  test(`${what}: when Gemini waits for the person while Codex still works, the band, the card and the pane all ask it`, { timeoutMs: 30_000 }, async ($, on) => {
+    const w = world(on, { antigravity: 'running', geminiAsks: true, holdGemini: true })
+    await $.session.start({ cwd: 'C:\repo', surface: 'desktop', isInteractive: true } as never)
+    await $.tool.call(start as never)
+    for (let i = 0; i < 4; i++) {
+      await w.clock.settle()
+      await w.clock.advance(300)
+    }
+    const band = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} } } as never)
+    const strip = (await band.findAll({ type: 'Svg' })).map(x => String(x.props?.source)).join('')
+    expect(strip).toContain('NEEDS YOUR OK')
+    expect(strip).toContain('library/README.md')
+    expect(strip).not.toContain('Codex waits for you')
+    const keys = (await band.findAll({})).map((x: any) => String(x.key ?? ''))
+    expect(keys.some(k => /^band-permit-once-/.test(k))).toBe(true)
+    await band.unmount()
+    // One piece of work waits, not two.
+    const folded = await $.ui.mount({ plugin: 'claudex', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 12, bodyColumns: 100, scroll: { offset: 0, bodyRows: 12 }, view: {} } } as never)
+    expect(String((await folded.find({ key: 'band-need-you' }))?.props?.label)).toBe('● 1 needs you')
+    await folded.unmount()
+
+    const card_ = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...card('tu-pair-ok', start.tool, true) })
+    expect(await card_.find({ type: 'Text', text: /Gemini asks you/ })).toBeDefined()
+    await card_.unmount()
+
+    // The list says whose move it is, and Codex's side open in the pane does not hide it.
+    const pane = await $.ui.mount({ plugin: 'claudex', surface: 'desktop', ...PANE })
+    const open = (await pane.findAll({})).map((x: any) => String(x.key ?? '')).find(k => /^live-permit-/.test(k)) as string
+    expect(open).toBeDefined()
+    await pane.press({ key: open })
+    const once = (await pane.findAll({})).find((x: any) => /permit-.*-once$/.test(String(x.key ?? '')))
+    expect(once).toBeDefined()
+    w.gates['inbox-aside']?.open()
+    await w.clock.settle()
+    await pane.press({ key: String(once?.key) })
+    expect(w.inbox.find(x => x.type === 'permit')).toMatchObject({ call: 'permit-g1', allow: true })
+    await pane.unmount()
+    w.gates.gemini?.open()
+    w.gates.review?.open()
+    await w.clock.settle()
+  })
+}

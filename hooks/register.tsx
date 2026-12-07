@@ -264,9 +264,17 @@ export const GEMINI_DEFAULT = { model: 'gemini-4-neon', effort: 'high' }
 const DEFAULTS_VERSION = 2
 /** Which partner a model id belongs to, when it says. */
 export const partnerOfModel = (model?: string): Partner | undefined => (!model?.trim() ? undefined : /^(gemini|orchestrator)/i.test(model.trim()) ? 'gemini' : 'codex')
+/** Gemini's models as Antigravity last offered them: they come and go with its updates. */
+let geminiModels: string[] = []
+/** The person's Gemini model while Antigravity offers it, else the default one (their pick stays saved for when it is back). */
+export function geminiModelOf(p: Prefs) {
+  const pick = p.geminiModel || GEMINI_DEFAULT.model
+  if (!geminiModels.length || geminiModels.includes(pick)) return pick
+  return geminiModels.includes(GEMINI_DEFAULT.model) ? GEMINI_DEFAULT.model : (geminiModels.find(m => /^gemini/.test(m)) ?? GEMINI_DEFAULT.model)
+}
 /** The model and effort a new round with this partner runs with: the person's picks for it. */
 export function picksFor(p: Prefs, partner: Partner): { partner: Partner; model: string; effort: string } {
-  return partner === 'gemini' ? { partner, model: p.geminiModel || GEMINI_DEFAULT.model, effort: p.geminiEffort || GEMINI_DEFAULT.effort } : { partner, model: p.model, effort: p.effort }
+  return partner === 'gemini' ? { partner, model: geminiModelOf(p), effort: p.geminiEffort || GEMINI_DEFAULT.effort } : { partner, model: p.model, effort: p.effort }
 }
 
 export function claudeName(id: string) {
@@ -465,6 +473,7 @@ export async function probeGemini($: Engine, force = false): Promise<GeminiInfo>
   }
   await update($, gemini, () => g)
   geminiOn = Boolean(g.running && g.signedIn && !g.error)
+  geminiModels = g.models.map(m => m.id)
   // Kept for the next session's first moments, before its own probe answers (the default pick follows it).
   void $.store.set('gemini', g).catch(() => undefined)
   return g
@@ -481,10 +490,14 @@ export function pickOf(p: Prefs): 'codex' | 'gemini' | 'both' {
   return p.partner ?? (geminiOn ? 'both' : 'codex')
 }
 
-/** Gemini can run: the Antigravity app is running and signed in. Else why not, in words to act on. */
+/**
+ * Gemini can run: the Antigravity app is installed and signed in. Else why not, in words to act on. A look that
+ * failed without saying why is taken once more, and then is no reason not to try: the run says what is wrong.
+ */
 export async function preflightGemini($: Engine) {
-  const g = await probeGemini($)
-  if (g.running && g.error) throw new Error(`Antigravity could not be reached: ${g.error}`)
+  let g = await probeGemini($)
+  if (g.error) g = await probeGemini($, true)
+  if (g.error) return g
   if (!g.running) throw new Error(g.installed === false ? GEMINI_MISSING : g.signIn ? GEMINI_SIGN_IN : GEMINI_CLOSED)
   if (!g.signedIn) throw new Error(GEMINI_SIGN_IN)
   return g
@@ -749,6 +762,8 @@ export type CodexEvents = {
   permitSettled?: (call: string, allow: boolean, timeout: boolean, kept?: 'session' | 'always') => Promise<void>
   /** The plan's usage, as Codex reports it during the run. */
   limits?: (rateLimits: Record<string, any>) => Promise<void>
+  /** Gemini's bridge: nothing to show for a while, but the run is still at work. */
+  alive?: () => Promise<void>
 }
 
 /** A permission request as the bridge printed it, for the round. */
@@ -765,6 +780,7 @@ function permitOfEvent(ev: any): Permit {
     ...(ev.url ? { url: cut(String(ev.url), 1000) } : {}),
     ...(Array.isArray(ev.options) && ev.options.length ? { options: ev.options.slice(0, 6).map((o: unknown) => cut(String(o), 60)) } : {}),
     ...(Array.isArray(ev.persist) ? { persist: ev.persist.filter((x: unknown): x is 'session' | 'always' => x === 'session' || x === 'always') } : {}),
+    ...(ev.folder ? { folder: cut(String(ev.folder), 300) } : {}),
     at: Date.now(),
     state: ev.refused ? 'refused' : 'waiting',
     ...(ev.refused ? { refused: cut(String(ev.refused), 200) } : {}),
@@ -948,6 +964,7 @@ export async function runCodex($: Engine, key: string, argv: string[], cwd: stri
           await on.permitSettled?.(String(ev.call_id), ev.allow === true, Boolean(ev.timeout), ev.persist === 'session' || ev.persist === 'always' ? ev.persist : undefined)
         }
         else if (type === 'limits.updated' && ev.rate_limits) await on.limits?.(ev.rate_limits)
+        else if (type === 'partner.alive') await on.alive?.()
         else if (type === 'turn.interrupted') cancelled.add(key)
         else if (kind === 'web_search' && type === 'item.started') await on.webSearch?.(id, String(item.query ?? ''))
         else if (kind === 'mcp_tool_call' && type === 'item.started') await on.tool?.(id, `${item.server ?? 'tool'} · ${item.tool ?? ''}`)
@@ -1985,7 +2002,7 @@ function sideOf(c: Consult): TrioSide {
   const st = c.status
   const state: TrioSide['state'] = st === 'queued' ? 'queued' : WAITING.has(st) ? 'working' : st === 'done' ? 'done' : st === 'failed' ? 'failed' : 'stopped'
   const step = [...c.steps].reverse().find(s => s.verb !== 'Note' && s.verb !== 'Think')
-  const doing = state === 'working' ? (step ? `${step.verb === 'Read' ? '' : `${step.verb.toLowerCase()} `}${fileName(step.text)}`.trim() : st === 'sending' ? 'starting' : 'thinking') : undefined
+  const doing = state === 'working' ? (permitWaiting(c) ? 'needs your OK' : askWaiting(c) ? 'asks Claude' : step ? `${step.verb === 'Read' ? '' : `${step.verb.toLowerCase()} `}${fileName(step.text)}`.trim() : st === 'sending' ? 'starting' : 'thinking') : undefined
   const approve = c.verdict === 'approve' || c.verdict === 'approve_with_nits'
   const stamp = state === 'done' ? (c.kind === 'task' ? TASK_STAMP[c.task?.state ?? 'ready'].label : c.verdict ? VERDICT_LABEL[c.verdict] : 'Answered') : undefined
   const stampColour = state === 'done' ? (c.kind === 'task' ? (c.task?.state === 'applied' ? GOOD : BUILD) : c.verdict ? verdictColour(c.verdict) : colourOf(c)) : undefined
@@ -2008,7 +2025,10 @@ export function pairStage(list: Consult[], a: Consult, b: Consult, at: number): 
   const joint = head.kind === 'joint'
   const claudeLooking = joint && !head.mine
   const other = (x: Consult) => (x === a ? b : a)
-  const headline = joint
+  const asks = [a, b].find(x => permitWaiting(x))
+  const headline = asks
+    ? `${nameOf(asks)} needs your OK to go on`
+    : joint
     ? claudeLooking
       ? busy.length === 2
         ? 'All three reviewing, each on their own'
@@ -2568,11 +2588,37 @@ const YOU = '#E5B94E'
 const VIOLET = '#a78bfa'
 const MOVER_COLOUR: Record<Mover, string> = { codex: CODEX, claude: CLAUDE, you: YOU, done: GOOD }
 const MOVER_NAME: Record<Mover, string> = { codex: 'Codex', claude: 'Claude', you: 'You', done: 'Done' }
+/** The mover "codex" is the thread's partner: Codex, or Gemini in its own name and colour. */
+const moverName = (who: Mover, partner?: Partner) => (who === 'codex' && partner === 'gemini' ? PARTNER_NAME.gemini : MOVER_NAME[who])
+const moverColour = (who: Mover, partner?: Partner) => (who === 'codex' && partner === 'gemini' ? GEMINI : MOVER_COLOUR[who])
 
 /** Claude's turn goes stale: after this long untouched, what it left is the person's to pick up. */
 const CLAUDE_TURN_MS = 6 * 3600_000
 
-export function moveOf(list: Consult[], thread: string): { who: Mover; words: string } {
+type Move = { who: Mover; words: string; partner?: Partner }
+
+export function moveOf(list: Consult[], thread: string): Move {
+  const m = moveWords(list, thread)
+  const head = threadOf(list, thread)[0]
+  return { ...m, words: voice(head, m.words), partner: partnerOf(head) }
+}
+
+/**
+ * Whose move a whole piece of work is. A pair and a council of three are two conversations under one row: what waits
+ * for the person in either comes first, then whichever half still runs, then what the other half left to do.
+ */
+export function workMove(list: Consult[], thread: string): Move {
+  const own = moveOf(list, thread)
+  const other = otherHalf(list, thread)
+  if (!other.length) return own
+  const asks = permitRound(list, thread)
+  if (asks) return moveOf(list, asks.thread)
+  const otherThread = (other[0] as Consult).thread
+  const runs = (rounds: Consult[]) => rounds.some(c => WAITING.has(c.status))
+  if (runs(threadOf(list, thread)) !== runs(other)) return runs(other) ? moveOf(list, otherThread) : own
+  return own.who === 'done' && own.words !== 'stopped' && (other[0] as Consult).kind !== 'task' ? moveOf(list, otherThread) : own
+}
+function moveWords(list: Consult[], thread: string): { who: Mover; words: string } {
   const rounds = threadOf(list, thread)
   const head = rounds[0] as Consult
   const last = rounds[rounds.length - 1] as Consult
@@ -2659,11 +2705,11 @@ export function moveOf(list: Consult[], thread: string): { who: Mover; words: st
 }
 
 /** Whose move, as a coloured line: "● Claude: checking it". */
-function MoveTag(el: Elements, m: { who: Mover; words: string }, max = 44) {
+function MoveTag(el: Elements, m: Move, max = 44) {
   const { Text } = el
   return (
-    <Text color={MOVER_COLOUR[m.who]} bold={m.who === 'you'} dimColor={m.who === 'done'} wrap="truncate-end">
-      {m.who === 'done' ? '✓' : '●'} {MOVER_NAME[m.who]}: {cut(m.words, max)}
+    <Text color={moverColour(m.who, m.partner)} bold={m.who === 'you'} dimColor={m.who === 'done'} wrap="truncate-end">
+      {m.who === 'done' ? '✓' : '●'} {moverName(m.who, m.partner)}: {cut(m.words, max)}
     </Text>
   )
 }
@@ -2744,7 +2790,9 @@ function Timeline(el: Elements, list: Consult[], thread: string, max = 9, width?
   const { Box, Text, Svg } = el
   const steps = timelineOf(list, thread)
   if (steps.length < 2) return null
-  if (Svg && width) return <Svg key={`journey-${thread}`} source={journeySvg(steps.map(x => ({ ...x, text: shortStep(x.text) })) as JourneyStep[], width)} alt={`How it went: ${steps.map(s => `${MOVER_NAME[s.who]} ${s.text}`).join(', then ')}`} width={width} height={JOURNEY_HEIGHT} />
+  const head = threadOf(list, thread)[0]
+  const partner = partnerOf(head)
+  if (Svg && width) return <Svg key={`journey-${thread}`} source={tint(journeySvg(steps.map(x => ({ ...x, text: shortStep(x.text) })) as JourneyStep[], width), head)} alt={`How it went: ${steps.map(s => `${moverName(s.who, partner)} ${s.text}`).join(', then ')}`} width={width} height={JOURNEY_HEIGHT} />
   const shown = steps.slice(-max)
   const earlier = steps.length - shown.length
   return (
@@ -2752,8 +2800,8 @@ function Timeline(el: Elements, list: Consult[], thread: string, max = 9, width?
       {earlier > 0 && <Text dimColor>…{earlier} earlier →</Text>}
       {shown.map((step, i) => (
         <Box key={`step-${thread}-${i}`} flexDirection="row" gap={1}>
-          <Text color={MOVER_COLOUR[step.who]} bold>
-            {MOVER_NAME[step.who]}
+          <Text color={moverColour(step.who, partner)} bold>
+            {moverName(step.who, partner)}
           </Text>
           <Text dimColor>
             {step.text}
@@ -3286,7 +3334,20 @@ function envelopeFor(c: Consult, prompt: string) {
       if (c.task.checks?.length) context.checks = { value: `Checks this project defines:\n${c.task.checks.map(x => `- ${x}`).join('\n')}`, kind: 'application' }
     }
   }
-  return JSON.stringify({ prompt, instructions, ...(Object.keys(context).length ? { context } : {}) })
+  return JSON.stringify({ prompt, instructions, ...(Object.keys(context).length ? { context } : {}), ...(partnerOf(c) === 'gemini' ? readsFor(c) : {}) })
+}
+
+/** Whether a file is given by its own full path, so that it may lie outside the project. */
+const outsideLike = (file: string) => /^([A-Za-z]:|\.\.|~|\$HOME)?[\\/]/.test(file)
+
+/**
+ * What Gemini may read outside the project: what the asker's own words name (`named`: the request, its background,
+ * the plan, a council's brief; never evidence, which is quoted from elsewhere), and for a task the repository its
+ * worktree was made from. Antigravity asks about anything else, and that goes to the person.
+ */
+export function readsFor(c: Consult) {
+  const named = [c.request, c.context, c.plan, c.council?.brief, c.between?.changes, c.between?.checks, ...(c.lookAt ?? []), c.planFile].filter(Boolean).join('\n')
+  return { named, ...(c.kind === 'task' && c.task?.worktree ? { reads: [roundCwd(c)] } : {}) }
 }
 
 function firstPrompt(input: {
@@ -3680,9 +3741,7 @@ function argvFor(c: Consult, codex: string, root: string, tier?: string) {
     // A new thread that starts from another's history: a fix task from its review, another try at a task.
     ...(!c.codexThread && c.forkFrom ? ['-Fork', c.forkFrom] : []),
     ...(c.images?.length ? ['-Images', JSON.stringify(c.images)] : []),
-    // Codex may ask Claude, and tell it things, when Claude can take them: not while Claude waits on this
-    // very run (a call with wait: true), and not in a joint review or a council, whose looks stay independent.
-    ...(c.background && c.kind !== 'joint' && c.kind !== 'compare' && c.kind !== 'council' ? ['-Ask', ASK_CLAUDE, '-AskWait', String(ASK_WAIT_MS), '-Tell', TELL_CLAUDE, '-Later', ASK_LATER] : []),
+    ...(mayAsk(c) ? ['-Ask', ASK_CLAUDE, '-AskWait', String(ASK_WAIT_MS), '-Tell', TELL_CLAUDE, '-Later', ASK_LATER] : []),
     // What Codex's own tools ask permission for goes to the person, in every run.
     '-PermitWait',
     String(PERMIT_WAIT_MS),
@@ -3696,8 +3755,8 @@ function argvFor(c: Consult, codex: string, root: string, tier?: string) {
 
 /**
  * Gemini's round through the Antigravity app (scripts/antigravity.mjs), which prints the same events as
- * appserver.mjs. It reviews in Antigravity's research-only mode and sandbox, and has none of Codex's
- * ask/tell tools or permission requests: Claude reaches it with notes and side questions.
+ * appserver.mjs. It reviews with the project read-only and its commands in Antigravity's sandbox. What it asks
+ * permission for goes to the person; a question of its own goes to Claude, under the same rules as Codex's.
  */
 function geminiArgv(c: Consult, root: string) {
   const isTask = c.kind === 'task'
@@ -3721,6 +3780,9 @@ function geminiArgv(c: Consult, root: string) {
     newInbox(c.id),
     ...(c.round > 1 && c.codexThread ? ['-Thread', c.codexThread] : []),
     ...(c.images?.length ? ['-Images', JSON.stringify(c.images)] : []),
+    ...(mayAsk(c) ? ['-Ask', '1', '-AskWait', String(ASK_WAIT_MS)] : []),
+    '-PermitWait',
+    String(GEMINI_PERMIT_WAIT_MS),
     '-Envelope',
     '1',
     ...(c.title ? ['-Title', cut(c.title, 100)] : []),
@@ -3729,6 +3791,14 @@ function geminiArgv(c: Consult, root: string) {
 
 /** How long a permission request waits for the person before it is declined. */
 const PERMIT_WAIT_MS = 5 * 60_000
+/** Gemini's are for a file outside the project, which it mostly does without: it goes on sooner. */
+const GEMINI_PERMIT_WAIT_MS = 3 * 60_000
+
+/**
+ * Whether a partner may ask Claude, and tell it things, mid-run: when Claude can take them. Not while Claude waits
+ * on this very run (a call with wait: true), and not in a joint review or a council, whose looks stay independent.
+ */
+const mayAsk = (c: Consult) => c.background && c.kind !== 'joint' && c.kind !== 'compare' && c.kind !== 'council'
 
 /** The ask_claude tool as Codex reads it: the one place that says when Codex should ask. */
 const ASK_CLAUDE =
@@ -3937,7 +4007,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
         await clashCheck($, id, files.map(f => f.path))
       },
       steer: async (note, ok, error) => {
-        await setSteer($, id, note, ok ? { state: 'sent', error: undefined } : { state: 'failed', error: error ?? 'Codex did not take it' })
+        await setSteer($, id, note, ok ? { state: 'sent', error: undefined } : { state: 'failed', error: error ?? (gem ? 'Gemini did not take it' : 'Codex did not take it') })
         // An answer to a ticket that missed the turn: kept for the next round instead.
         const ticket = (await find($, id))?.asks?.find(a => a.id === note && a.later && a.answer)
         if (ticket && ticket.state === 'waiting') {
@@ -3947,14 +4017,14 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
         await persist($)
       },
       aside: async (q, r) => {
-        await setAside($, id, q, r.answer ? { state: 'answered', answer: cut(asideAnswer(r.answer), KEEP_TEXT), answeredAt: Date.now(), error: undefined, tokens: r.tokens } : { state: 'failed', error: r.error ?? 'Codex did not answer', tokens: r.tokens })
+        await setAside($, id, q, r.answer ? { state: 'answered', answer: cut(asideAnswer(r.answer), KEEP_TEXT), answeredAt: Date.now(), error: undefined, tokens: r.tokens } : { state: 'failed', error: r.error ?? (gem ? 'Gemini did not answer' : 'Codex did not answer'), tokens: r.tokens })
         await persist($)
       },
       question: async (call, question, later) => {
         const asked: Ask = { id: call, question: cut(question, KEEP_TEXT), at: Date.now(), state: 'waiting', ...(later ? { later: true } : {}) }
         await apply(c => ({ ...c, asks: [...(c.asks ?? []), asked] }))
         await persist($)
-        $.ui.toast(`${later ? 'Codex asks Claude, and carries on' : 'Codex asks Claude'}: ${cut(question, 90)}`, { timeoutMs: 6000 })
+        $.ui.toast(`${gem ? 'Gemini' : 'Codex'} asks Claude${later ? ', and carries on' : ''}: ${cut(question, 90)}`, { timeoutMs: 6000 })
         const now = await find($, id)
         if (now) await tellClaude($, `[claudex] ${askText(now, { ...asked, question })}`, id, 'ask', asked.id)
       },
@@ -3974,7 +4044,7 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
       permit: async p => {
         await apply(c => ({ ...c, permits: [...(c.permits ?? []).filter(x => x.id !== p.id), p].slice(-KEEP_HEARD) }))
         await persist($)
-        if (p.state === 'waiting') $.ui.toast(`Codex needs your OK: ${cut(p.title, 80)}`, { timeoutMs: 8000 })
+        if (p.state === 'waiting') $.ui.toast(`${gem ? 'Gemini' : 'Codex'} needs your OK: ${cut(p.title, 80)}`, { timeoutMs: 8000 })
       },
       permitSettled: async (call, allow, timeout, kept) => {
         await apply(c => ({
@@ -3989,6 +4059,8 @@ async function runRound($: Engine, id: string, prompt: string): Promise<Consult 
         await persist($)
       },
       limits: async r => mergeLimits($, r),
+      // Not a sign of progress: how long it has been quiet goes on counting.
+      alive: async () => patch($, id, c => ({ ...c, checkIn: { at: Date.now(), alive: true, found: true }, stalled: false })),
     }
     const tier = tierFor((await read($, prefs)).tier, ready.model, await read($, info))
     // A later round with no thread to carry on (a fresh start after a fallback failed, then a retry): it starts
@@ -4301,8 +4373,8 @@ async function deliverSteer($: Engine, id: string, note: string) {
 
 /** Why a note cannot go to this round, or nothing when it can. */
 function steerProblem(c: Consult) {
-  if (!WAITING.has(c.status)) return `Codex already finished ${c.thread}.`
-  if (!ours(c)) return `Codex is working on ${c.thread} in another chat; send the note from there.`
+  if (!WAITING.has(c.status)) return say(c)`Codex already finished ${c.thread}.`
+  if (!ours(c)) return say(c)`Codex is working on ${c.thread} in another chat; send the note from there.`
   return undefined
 }
 
@@ -4323,12 +4395,12 @@ export async function tellCodex($: Engine, id: string, text: string, from: Steer
   if (!c) return { ok: false, message: 'There is no such round.' }
   if (!clean) return { ok: false, message: 'Write the note first.' }
   // Never cut short on the way: the end of a note is often its point.
-  if (clean.length > KEEP_TEXT) return { ok: false, message: `That is ${clean.length.toLocaleString('en')} characters; Codex takes up to ${KEEP_TEXT.toLocaleString('en')} at once. Shorten it, or put the detail in a file and point Codex at it.` }
+  if (clean.length > KEEP_TEXT) return { ok: false, message: say(c)`That is ${clean.length.toLocaleString('en')} characters; Codex takes up to ${KEEP_TEXT.toLocaleString('en')} at once. Shorten it, or put the detail in a file and point Codex at it.` }
   // A ticket answered once the turn is over, or a note for the next round: kept for that round.
   const ticket = question ? (c.asks ?? []).find(a => a.id === question && a.later) : undefined
   if (ticket && (ticket.answer || ticket.state !== 'waiting')) return { ok: false, message: 'That question is answered already.' }
   if (when === 'next' || (ticket && !WAITING.has(c.status))) {
-    if (!ours(c) && WAITING.has(c.status)) return { ok: false, message: `Codex is working on ${c.thread} in another chat; send it from there.` }
+    if (!ours(c) && WAITING.has(c.status)) return { ok: false, message: say(c)`Codex is working on ${c.thread} in another chat; send it from there.` }
     if (ticket) {
       // Accepted once, claimed in memory before anything is written: another dispatch at the same
       // moment may not see this one's writes yet, but it sees the claim.
@@ -4444,11 +4516,28 @@ async function asideSettled($: Engine, aside: string, ms: number) {
 
 /** Why a side question cannot go to this round, or nothing when it can. */
 function asideProblem(c: Consult, head?: Consult) {
-  if (!WAITING.has(c.status)) return `Codex already finished ${c.thread}: its result has what it found.`
-  if (!ours(c)) return `Codex is working on ${c.thread} in another chat; ask from there.`
-  if (c.kind === 'council') return `${c.thread} is a council round: Codex's score stays sealed until your seat is in, so it takes no side questions while it scores.`
-  if ((c.kind === 'joint' || c.kind === 'compare') && !head?.mine) return `${c.thread} is a joint review: Codex looks on its own until your findings are in, so it takes no side questions meanwhile.`
+  if (!WAITING.has(c.status)) return say(c)`Codex already finished ${c.thread}: its result has what it found.`
+  if (!ours(c)) return say(c)`Codex is working on ${c.thread} in another chat; ask from there.`
+  if (c.kind === 'council') return say(c)`${c.thread} is a council round: Codex's score stays sealed until your seat is in, so it takes no side questions while it scores.`
+  if ((c.kind === 'joint' || c.kind === 'compare') && !head?.mine) return say(c)`${c.thread} is a joint review: Codex looks on its own until your findings are in, so it takes no side questions meanwhile.`
   return undefined
+}
+
+/** Where a running round stands, as the mod itself sees it: an answer from its work alone sounds under way even when it is held up. */
+export function standingOf(c: Consult, at = Date.now()) {
+  const acts = c.steps.filter(s => s.verb !== 'Note' && s.verb !== 'Think')
+  const last = acts.at(-1)
+  const quiet = at - (c.lastEventAt ?? at)
+  const permit = permitWaiting(c)
+  const question = askWaiting(c)
+  return ` Where it stands: ${[
+    `${seconds(at - (c.startedAt ?? c.createdAt))} in`,
+    `${plural(acts.length, 'step')} so far${last ? `, the last: ${last.verb} ${cut(last.text, 80)}` : ''}`,
+    permit ? `held up: it waits for the user's OK (${cut(permit.title, 120)})` : question ? `held up: it waits for your answer to its question` : '',
+    !permit && !question && quiet > 120_000 ? `no news from it for ${seconds(quiet)}${c.checkIn?.alive ? ', but it is still at work' : ''}` : '',
+  ]
+    .filter(Boolean)
+    .join('; ')}.`
 }
 
 /** Asks Codex a side question about a round it is running, and waits for the answer. */
@@ -4460,22 +4549,22 @@ export async function askAside($: Engine, id: string, question: string, from: As
   if (clean.length > ASIDE_MAX) return { ok: false, message: `That is ${clean.length.toLocaleString('en')} characters; a side question takes up to ${ASIDE_MAX.toLocaleString('en')}. Ask something shorter.` }
   const problem = asideProblem(c, threadOf(await all($), c.thread)[0])
   if (problem) return { ok: false, message: problem }
-  if (!bridges.has(id)) return { ok: false, message: `Codex has not started on ${c.thread} yet; ask once it is working.` }
+  if (!bridges.has(id)) return { ok: false, message: say(c)`Codex has not started on ${c.thread} yet; ask once it is working.` }
   const aside: Aside = { id: `Q${shortId().slice(0, 6).toUpperCase()}`, from, question: clean, at: Date.now(), state: 'asking', ...(toolUseId ? { toolUseId } : {}) }
   await patch($, id, x => ({ ...x, asides: [...(x.asides ?? []), aside] }))
   await persist($)
   if (!(await toInbox($, id, { type: 'aside', id: aside.id, from, text: asideText(aside) }))) {
-    await setAside($, id, aside.id, { state: 'failed', error: 'Could not reach Codex' })
+    await setAside($, id, aside.id, { state: 'failed', error: `Could not reach ${nameOf(c)}` })
     await persist($)
-    return { ok: false, message: 'Could not reach Codex.' }
+    return { ok: false, message: `Could not reach ${nameOf(c)}.` }
   }
   const fate = await asideSettled($, aside.id, ASIDE_WAIT_MS)
   if (!fate) {
     await setAside($, id, aside.id, { state: 'failed', error: 'No answer in time' })
     await persist($)
-    return { ok: false, message: `Codex did not answer in time; it carries on with ${c.thread} regardless.` }
+    return { ok: false, message: say(c)`Codex did not answer in time; it carries on with ${c.thread} regardless.` }
   }
-  if (fate.state === 'failed') return { ok: false, message: `Codex could not answer (${fate.error ?? 'no answer'}); it carries on with ${c.thread} regardless.`, aside: fate }
+  if (fate.state === 'failed') return { ok: false, message: say(c)`Codex could not answer (${fate.error ?? 'no answer'}); it carries on with ${c.thread} regardless.`, aside: fate }
   return { ok: true, message: fate.answer ?? '', aside: fate }
 }
 
@@ -4662,7 +4751,7 @@ async function answerPermit($: Engine, id: string, permitId: string, allow: bool
   if (!(await toInbox($, id, { type: 'permit', call: permitId, allow, ...(kept ? { persist: kept } : {}), ...(choice !== undefined ? { choice } : {}) }))) {
     claims.delete(claim)
     await patch($, id, x => ({ ...x, permits: (x.permits ?? []).map(q => (q.id === permitId && q.state === 'sending' ? { ...q, state: 'waiting' as const } : q)) }))
-    $.ui.toast('Codex has finished: there is nothing to answer')
+    $.ui.toast(`${nameOf(c)} has finished: there is nothing to answer`)
     return
   }
   await persist($)
@@ -4671,12 +4760,19 @@ async function answerPermit($: Engine, id: string, permitId: string, allow: bool
 /** The permission waiting on the person in a running round, if any. */
 const permitWaiting = (c: Consult) => (WAITING.has(c.status) ? (c.permits ?? []).find(p => p.state === 'waiting' || p.state === 'sending') : undefined)
 
+/** The rounds of a piece of work that wait for the person's OK: either half's, or both, of a pair or a council of three. */
+export const permitRounds = (list: Consult[], thread: string) => groupThreads(list, thread).flatMap(t => threadOf(list, t)).filter(r => permitWaiting(r))
+export const permitRound = (list: Consult[], thread: string) => permitRounds(list, thread)[0]
+
+/** What "for this conversation" opens, on its button: a file's whole folder when the request says so (Gemini's), else the thing itself. */
+const sessionLabel = (p: Permit, short = false) => (p.folder ? `Allow all of ${cut(fileName(p.folder) || p.folder, 32)}` : short ? 'Allow for now' : 'Allow for this conversation')
+
 /** A site as people say it: localhost:4517, example.com. */
 const siteOf = (origin?: string) => (origin ?? '').replace(/^[a-z]+:\/\//i, '').replace(/\/$/, '')
 
 /** What became of a permission, in a few words. */
 function permitWords(p: Permit) {
-  if (p.state === 'allowed') return p.kept === 'always' ? 'you allowed it from now on' : p.kept === 'session' ? 'you allowed it for this conversation' : p.choice ? `you chose “${p.choice}”` : 'you allowed it once'
+  if (p.state === 'allowed') return p.kept === 'always' ? 'you allowed it from now on' : p.kept === 'session' ? (p.folder ? `you allowed all of ${p.folder} for this conversation` : 'you allowed it for this conversation') : p.choice ? `you chose “${p.choice}”` : 'you allowed it once'
   if (p.state === 'denied') return 'you said no'
   if (p.state === 'timeout') return 'no answer in time, so no'
   if (p.state === 'refused') return `turned down: ${p.refused ?? 'not possible here'}`
@@ -5177,6 +5273,7 @@ export async function startFirst($: Engine, s: Start) {
     images: s.images?.length ? s.images : undefined,
     targets: s.targets?.length ? s.targets : undefined,
     named: s.kind === 'task' && s.files.length ? s.files : undefined,
+    ...(s.files.some(outsideLike) ? { lookAt: s.files.filter(outsideLike).slice(0, 40) } : {}),
     sealed: s.kind === 'joint' ? true : undefined,
     loop: s.loop,
     job: s.job,
@@ -5509,16 +5606,18 @@ const checking = new Set<string>()
  * be seen of the run: its process (the bridge and the Codex under it), whether
  * that is doing anything, and when it last wrote its session log. Codex drops
  * a connection that has been silent for five minutes by itself, so a live
- * process this quiet is thinking, not hung.
+ * process this quiet is thinking, not hung. Gemini's bridge says by itself that
+ * the run is at work (partner.alive, every few minutes), and ends one that hangs:
+ * only a bridge that says neither for this long gets here.
  */
 async function checkIn($: Engine, c: Consult) {
-  // Gemini's bridge waits on Antigravity itself and fails by itself when Antigravity goes; there is no Codex
-  // process or session log to look for.
-  if (partnerOf(c) === 'gemini') return
   checking.add(c.id)
   try {
     const pid = bridges.get(c.id)?.pid
-    const seen = await helper($, 'codex-alive.mjs', ['-Root', $.plugin.root, '-Started', String(c.startedAt ?? c.createdAt), '-Thread', c.codexThread ?? '', ...(pid ? ['-Pid', String(pid)] : [])], 60_000)
+    const seen: Record<string, unknown> =
+      partnerOf(c) === 'gemini'
+        ? { ok: true, found: bridges.has(c.id) }
+        : await helper($, 'codex-alive.mjs', ['-Root', $.plugin.root, '-Started', String(c.startedAt ?? c.createdAt), '-Thread', c.codexThread ?? '', ...(pid ? ['-Pid', String(pid)] : [])], 60_000)
     const now = await find($, c.id)
     // It spoke meanwhile, or finished: nothing to report.
     if (!seen.ok || !now || !RUNNING.has(now.status) || (now.lastEventAt ?? 0) > (c.lastEventAt ?? 0)) return
@@ -5528,9 +5627,9 @@ async function checkIn($: Engine, c: Consult) {
     if (alive) return
     const quiet = seconds(Date.now() - (c.lastEventAt ?? c.startedAt ?? Date.now()))
     const why = seen.found ? 'its process is idle and has written nothing in a long while' : 'its process is gone'
-    $.ui.toast(`Codex didn't answer a check-in on “${cut(c.title, 40)}”: ${why}. Stop or retry it from its card.`, { timeoutMs: 10_000 })
+    $.ui.toast(say(c)`Codex didn't answer a check-in on “${cut(c.title, 40)}”: ${why}. Stop or retry it from its card.`, { timeoutMs: 10_000 })
     if (c.from === 'claude' && c.background) {
-      await tellClaude($, `[claudex] Codex has been silent on ${c.thread} for ${quiet} and didn't answer a check-in (${why}): it is probably stuck. Tell the user, and offer to stop it with ${STOP} and try again.`, c.id, 'quiet')
+      await tellClaude($, say(c)`[claudex] Codex has been silent on ${c.thread} for ${quiet} and didn't answer a check-in (${why}): it is probably stuck. Tell the user, and offer to stop it with ${STOP} and try again.`, c.id, 'quiet')
     }
   } catch {
   } finally {
@@ -7176,7 +7275,7 @@ function MidRun(el: Elements, c: Consult) {
         at: p.at,
         node: Said(el, YOU, `permit-${p.id}`, [
           <Text color={YOU} bold>
-            🔒 {p.tool ?? 'Codex'} asked you · {agoShort(p.at)} · {permitWords(p)}
+            🔒 {p.tool ?? nameOf(c)} asked you · {agoShort(p.at)} · {permitWords(p)}
           </Text>,
           <Text wrap="wrap" dimColor>
             {p.title}
@@ -7199,7 +7298,7 @@ function MidRun(el: Elements, c: Consult) {
           </Box>
         ) : a.state === 'timeout' ? (
           <Text dimColor wrap="wrap">
-            No answer in time: Codex carried on with its own judgement.
+            No answer in time: {nameOf(c)} carried on with its own judgement.
           </Text>
         ) : a.state === 'closed' ? (
           <Text dimColor wrap="wrap">
@@ -7235,6 +7334,13 @@ function MidRun(el: Elements, c: Consult) {
   )
 }
 
+/** The permissions a piece of work waits on, whichever half asks, but for those that half's own page shows already. */
+function PermitOf($: Engine, el: Elements, list: Consult[], thread: string, where: string, shownOn?: string) {
+  const { Box } = el
+  const asking = permitRounds(list, thread).filter(c => c.thread !== shownOn)
+  return asking.length ? <Box flexDirection="column">{asking.map(c => PermitPrompt($, el, c, where))}</Box> : null
+}
+
 /**
  * A permission one of Codex's tools waits on, put to the person: what it
  * wants, then Allow once, the longer allows the tool offers (for this
@@ -7251,7 +7357,7 @@ function PermitPrompt($: Engine, el: Elements, c: Consult, where: string) {
     <Box key={key} flexDirection="column">
       <Box flexDirection="row" gap={1}>
         <Text color={YOU} bold>
-          🔒 {p.tool ?? 'Codex'} asks you
+          🔒 {p.tool ?? nameOf(c)} asks you
         </Text>
         <Box flexShrink={1}>
           <Text wrap="wrap">{p.title}</Text>
@@ -7286,7 +7392,7 @@ function PermitPrompt($: Engine, el: Elements, c: Consult, where: string) {
                 ]
               : [
                   <Button key={`${key}-once`} variant="primary" label="Allow once" onPress={answer(true)} />,
-                  p.persist?.includes('session') && <Button key={`${key}-session`} label="Allow for this conversation" onPress={answer(true, 'session')} />,
+                  p.persist?.includes('session') && <Button key={`${key}-session`} label={sessionLabel(p)} onPress={answer(true, 'session')} />,
                   p.persist?.includes('always') && <Button key={`${key}-always`} label={site ? `Always allow ${site}` : 'Always allow'} onPress={answer(true, 'always')} />,
                 ]}
           <Button key={`${key}-deny`} label="Deny" onPress={answer(false)} />
@@ -8959,7 +9065,9 @@ function councilParked(s: CouncilState, g?: CouncilState) {
 
 /** The board as the art draws it. */
 function councilBoard(list: Consult[], s: CouncilState, at: number, controls = 0): CouncilBoard {
-  const two = councilBoardOf(list, s, at, controls)
+  const asks = permitRound(list, s.head.thread)
+  const held = asks ? { headline: `${nameOf(asks)} needs your OK to go on` } : {}
+  const two = { ...councilBoardOf(list, s, at, controls), ...held }
   const g = trioOf(list, s)
   if (!g) return two
   // A council of three: Gemini's seat and scores beside Codex's, and where the three stand together.
@@ -8985,6 +9093,7 @@ function councilBoard(list: Consult[], s: CouncilState, at: number, controls = 0
     n: Math.max(s.n, g.n),
     phase,
     headline: trioHeadline(s, g, phase),
+    ...held,
     live: two.live || gLive,
     clock: seconds,
   }
@@ -9317,8 +9426,9 @@ function CouncilDetail($: Engine, el: Elements, surface: string, columns: number
           A council of three: Claude, Codex and Gemini each score on their own; it passes when all three reach the bar.
         </Text>
       )}
-      {MoveTag(el, moveOf(list, thread), Math.max(20, (columns ?? 60) - 14))}
+      {MoveTag(el, workMove(list, thread), Math.max(20, (columns ?? 60) - 14))}
       {CouncilBoardView(el, surface, list, s, columns, 'pane', at)}
+      {PermitOf($, el, list, thread, 'council-pane')}
       <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
         <Text color={YOU} bold>
           Bar {s.target}/10
@@ -9463,8 +9573,9 @@ export async function councilCard($: Engine, e: any, next: (e: any) => Promise<a
           </Text>
         )}
       </Box>
-      <Box paddingLeft={1} marginTop={1}>
-        {MoveTag(el, moveOf(list, c.thread), 60)}
+      <Box flexDirection="column" paddingLeft={1} marginTop={1}>
+        {PermitOf($, el, list, c.thread, `council-${c.id}`)}
+        {MoveTag(el, workMove(list, c.thread), 60)}
       </Box>
       <Box flexDirection="row" gap={1} paddingLeft={1} marginTop={1} flexWrap="wrap" alignItems="center">
         {CouncilActions($, el, list, s, `card-${c.id}`)}
@@ -9692,7 +9803,7 @@ async function consultCardOf($: Engine, e: any, el: Elements, list: Consult[], c
           {ClashLine(el, running)}
           {running.stalled && (
             <Text color={WARN} wrap="wrap">
-              Codex has sent nothing for {seconds(at - (running.lastEventAt ?? at))}. It may be thinking hard, or stuck: stop it if it stays quiet.
+              {nameOf(running)} has sent nothing for {seconds(at - (running.lastEventAt ?? at))}. It may be thinking hard, or stuck: stop it if it stays quiet.
             </Text>
           )}
         </Box>
@@ -10263,6 +10374,7 @@ function bandRow(list: Consult[], c: Consult, at: number): BandRow {
     steer: stage.steer,
     asking: stage.asking,
     permit: stage.permit,
+    permitFolder: Boolean(permit?.folder),
     tickets: ticketsOf(c).length || undefined,
     nextUp: nextUpOf(list, c.thread).length || undefined,
     ...bandMascots({ partner: c.partner, phase: c.status === 'queued' || c.status === 'sending' ? 'sending' : c.status === 'reading' ? 'reading' : 'thinking', stalled: c.stalled, queued: c.status === 'queued', kind: c.kind }),
@@ -10793,7 +10905,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   const hereOnly = Boolean(thisChat()) && vv.scope !== 'all'
   const needYou = [...latest.keys()].filter(t => {
     const head = threadOf(list, t)[0]
-    return inThisProject(head) && (!hereOnly || head?.chat === thisChat()) && moveOf(list, t).who === 'you'
+    return inThisProject(head) && !isSecondHalf(list, t) && (!hereOnly || head?.chat === thisChat()) && workMove(list, t).who === 'you'
   })
   const there = elsewhere.map(c => [c.id, c.status, c.title, c.chat, book[c.chat as string]?.title])
   // A job's running parts share one strip, once it has more than one part.
@@ -10804,10 +10916,13 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
   }))]
   // A pair asked of both partners has one strip: its Codex half's (or Gemini's, while only that one runs).
   const shownOnce = new Set<string>()
-  const loose = talks.filter(c => {
-    if (jobsLive.includes(jobOfRun(c)?.id ?? '')) return false
+  // What waits for the person's OK comes first, as the round that asks: a pair's or a council's other half at work must
+  // not hide it, nor a job's shared strip.
+  const asksYou = (c: Consult) => ours(c) && Boolean(permitWaiting(c))
+  const loose = [...talks.filter(asksYou), ...talks.filter(c => !asksYou(c))].filter(c => {
+    if (!asksYou(c) && jobsLive.includes(jobOfRun(c)?.id ?? '')) return false
     const shown = shownThread(list, c.thread)
-    if (shownOnce.has(shown)) return false
+    if (shownOnce.has(shown) && !asksYou(c)) return false
     shownOnce.add(shown)
     return true
   })
@@ -10889,7 +11004,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       const ownId = /([A-Z0-9]{4}(?:-\d+)?)$/.exec(key)?.[1]
       const found = ownId ? list.find(x => x.id === ownId) : undefined
       // A pair's picture shows both partners in their own colours: it takes neither's look.
-      const owner = found && !threadOf(list, found.thread)[0]?.twin ? found : undefined
+      const owner = found && (asksYou(found) || !threadOf(list, found.thread)[0]?.twin) ? found : undefined
       const alt = voice(owner, given_alt)
       const scene = `${key}|${alt}`
       const svg = tint(draw(sceneOffset(scene)), owner)
@@ -10900,8 +11015,8 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
           {answers && (
             <Box
               position="absolute"
-              bottom={hero ? 1 : 0}
-              left={hero ? 0 : 8}
+              bottom={1}
+              left={hero ? 0 : 10}
               {...(hero ? { right: Math.ceil(BAND_CONTROLS / 7.95) } : {})}
               flexDirection="row"
               justifyContent={hero ? 'center' : 'flex-start'}
@@ -10943,6 +11058,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
       const site = siteOf(p.origin)
       return [
         <Button key={`band-permit-once-${p.id}`} variant="primary" label="Allow once" onPress={() => void answerPermit($, c.id, p.id, true)} />,
+        p.folder && p.persist?.includes('session') && <Button key={`band-permit-session-${p.id}`} label={sessionLabel(p, true)} onPress={() => void answerPermit($, c.id, p.id, true, 'session')} />,
         p.persist?.includes('always') && <Button key={`band-permit-always-${p.id}`} label={site ? `Always allow ${site}` : 'Always allow'} onPress={() => void answerPermit($, c.id, p.id, true, 'always')} />,
         <Button key={`band-permit-deny-${p.id}`} label="Deny" onPress={() => void answerPermit($, c.id, p.id, false)} />,
       ]
@@ -10960,8 +11076,22 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
     // What a strip says aloud, and the note just sent, so its moment is a scene of its own.
     const said = (r: BandRow) => `${r.steer ? ` ${r.steer.from === 'claude' ? 'Claude' : 'You'} told Codex: ${r.steer.text}.` : ''}`
     const jobs = loose.length + jobsLive.length + (pictures.length ? 1 : 0)
+    const rowOf = (c: Consult) => {
+      const pairNow = asksYou(c) ? undefined : pairOf(list, c)
+      if (pairNow) {
+        const t = pairStage(list, pairNow[0], pairNow[1], at)
+        const running = pairNow.find(x => WAITING.has(x.status)) ?? c
+        rows.push(strip(`band-pair-${pairNow[0].id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioRowSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running)))
+        return
+      }
+      const row = bandRow(list, c, at)
+      const seconds = runSeconds(c, at)
+      rows.push(strip(`band-${c.id}`, `Codex: ${row.tag}, ${row.title}. ${row.doing}${said(row)}`, since => duetRowSvg({ ...row, clock: seconds === undefined ? undefined : seconds - since, steer: steerAt(row.steer, since) }, W), controls(c), permitAnswers(c)))
+    }
+    const asking = jobs > 1 ? loose.filter(asksYou).slice(0, 2) : []
+    for (const c of asking) rowOf(c)
 
-    for (const id of jobsLive.slice(0, 2)) {
+    for (const id of jobsLive.slice(0, 2 - rows.length)) {
       const job = bandJob(list, id, at)
       const secs = (at - jobStart(list, id)) / 1000
       const runs = talks.filter(c => jobOfRun(c)?.id === id)
@@ -10973,19 +11103,19 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         ]),
       )
     }
-    const councilLive = jobs === 1 && loose[0]?.kind === 'council' ? councilState(list, shownThread(list, loose[0].thread)) : undefined
+    const councilLive = jobs === 1 && loose[0]?.kind === 'council' && !asksYou(loose[0]) ? councilState(list, shownThread(list, loose[0].thread)) : undefined
     if (councilLive && loose[0]) {
       // One council round: its board, live.
       const c = loose[0]
       const board = councilBoard(list, councilLive, at, BAND_CONTROLS)
-      rows.push(strip(`band-${c.id}`, councilAlt(councilLive, list), since => councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - since }, W), controls(c), permitAnswers(c), true))
-    } else if (jobs === 1 && loose[0] && pairOf(list, loose[0])) {
+      rows.push(strip(`band-${c.id}`, councilAlt(councilLive, list), since => councilBoardSvg({ ...board, clock: board.clock === undefined ? undefined : board.clock - since }, W), controls(c), null, true))
+    } else if (jobs === 1 && loose[0] && !asksYou(loose[0]) && pairOf(list, loose[0])) {
       // One pair asked of both: the three of them on one stage.
       const c = loose[0]
       const [a, b] = pairOf(list, c) as [Consult, Consult]
       const t = pairStage(list, a, b, at)
       const running = [a, b].find(x => WAITING.has(x.status)) ?? c
-      rows.push(strip(`band-pair-${a.id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running), permitAnswers(running), true))
+      rows.push(strip(`band-pair-${a.id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running), null, true))
     } else if (jobs === 1 && loose[0]) {
       // One job: the stage in small.
       const c = loose[0]
@@ -10996,18 +11126,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         strip(`band-${c.id}`, `Codex: ${hero.tag}, ${hero.title}. ${hero.headline}. ${hero.doing}${said(hero)}`, since => duetHeroSvg({ ...hero, askedAgo: askedAgo(c), clock: seconds === undefined ? undefined : seconds - since, steer: steerAt(hero.steer, since) }, W), controls(c), permitAnswers(c), true),
       )
     } else {
-      for (const c of loose.slice(0, Math.max(0, 2 - rows.length))) {
-        const pairNow = pairOf(list, c)
-        if (pairNow) {
-          const t = pairStage(list, pairNow[0], pairNow[1], at)
-          const running = pairNow.find(x => WAITING.has(x.status)) ?? c
-          rows.push(strip(`band-pair-${pairNow[0].id}`, `Claude, Codex and Gemini: ${t.tag}, ${t.title}. ${t.headline}`, since => trioRowSvg({ ...t, controls: BAND_CONTROLS, clock: t.clock === undefined ? undefined : t.clock - since }, W), controls(running), permitAnswers(running)))
-          continue
-        }
-        const row = bandRow(list, c, at)
-        const seconds = runSeconds(c, at)
-        rows.push(strip(`band-${c.id}`, `Codex: ${row.tag}, ${row.title}. ${row.doing}${said(row)}`, since => duetRowSvg({ ...row, clock: seconds === undefined ? undefined : seconds - since, steer: steerAt(row.steer, since) }, W), controls(c), permitAnswers(c)))
-      }
+      for (const c of loose.filter(x => !asking.includes(x)).slice(0, Math.max(0, 2 - rows.length))) rowOf(c)
     }
     if (pictures.length && rows.length < 2) {
       const first = pictures[0] as Item
@@ -11262,7 +11381,7 @@ export async function band($: Engine, e: any, next: (e: any) => Promise<any>) {
         <Box key={`band-${c.id}`} flexDirection="row" gap={1} alignItems="center" paddingLeft={2}>
           <Box flexShrink={1} flexGrow={1}>
             <Text wrap="truncate-end" color={c.stalled ? WARN : undefined}>
-              {cut(c.title, 32)} — {row.thought ? `“${row.doing}”` : row.doing}
+              {cut(c.title, 32)} — {row.thought ? `“${row.doing}”` : voice(c, row.doing)}
             </Text>
           </Box>
           <Text dimColor>
@@ -11421,12 +11540,19 @@ function GeminiAbout(el: Elements, gem: GeminiInfo | null) {
   return <Text dimColor>{[gem.version ? `Antigravity ${gem.version}` : 'Antigravity', gem.plan ? `${gem.plan} plan` : '', gem.own ? 'no window needed' : 'through its open window'].filter(Boolean).join(' · ')}</Text>
 }
 
+/** A quota window of Antigravity's in words: "5-hour", "week", and with the model's name for one of its own ("Argon week"). */
+export function bucketName(b: { id: string; window: string }, long = false) {
+  const own = b.id.split('-').filter(w => !['gemini', 'weekly', '5h', 'daily', b.window].includes(w) && !/^\d/.test(w))[0]
+  const window = b.window === '5h' ? (long ? '5 hours' : '5-hour') : b.window === 'weekly' ? (long ? 'Weekly' : 'week') : b.window
+  return own ? `${own.charAt(0).toUpperCase()}${own.slice(1)} ${window.toLowerCase()}` : window
+}
+
 /** Gemini's most-used quota window in Antigravity: its percent used and its name, or nothing before a reading. */
 function gemTop(gem: GeminiInfo | null): { percent: number; name: string } | undefined {
   const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
   const low = buckets.sort((x, y) => (x.left as number) - (y.left as number))[0]
   if (!low) return undefined
-  return { percent: Math.max(0, Math.min(100, (1 - (low.left as number)) * 100)), name: low.id.includes('argon') ? 'Argon week' : low.window === '5h' ? '5-hour' : low.window === 'weekly' ? 'week' : low.window }
+  return { percent: Math.max(0, Math.min(100, (1 - (low.left as number)) * 100)), name: bucketName(low) }
 }
 
 /** The most-used of Gemini's quotas in Antigravity, in a few words ("5-hour 40% used"), or nothing. */
@@ -11434,7 +11560,7 @@ function gemLeft(gem: GeminiInfo | null) {
   const buckets = (gem?.usage?.groups ?? []).filter(g => /gemini/i.test(g.name)).flatMap(g => g.buckets).filter(b => typeof b.left === 'number')
   const low = buckets.sort((x, y) => (x.left as number) - (y.left as number))[0]
   if (!low) return ''
-  return `${low.window === '5h' ? '5-hour' : low.window === 'weekly' ? 'week' : low.window} ${Math.round((1 - (low.left as number)) * 100)}% used`
+  return `${bucketName(low)} ${Math.round((1 - (low.left as number)) * 100)}% used`
 }
 
 /** Gemini's line in the pane: whether Antigravity runs, its plan, and how much of its Gemini quota is used. */
@@ -11449,7 +11575,7 @@ function GeminiFacts(el: Elements, gem: GeminiInfo | null) {
     .filter(b => typeof b.left === 'number')
     .map(b => {
       const pct = Math.round((1 - (b.left as number)) * 100)
-      const name = b.id.includes('argon') ? 'Argon week' : b.window === '5h' ? '5-hour' : b.window === 'weekly' ? 'week' : b.window
+      const name = bucketName(b)
       return { pct, words: `${name} ${pct}%${b.resetsAt && b.resetsAt > now && pct >= 50 ? ` (resets in ${span(b.resetsAt - now)})` : ''}` }
     })
   const top = Math.max(0, ...used.map(x => x.pct))
@@ -11482,7 +11608,7 @@ function Board(
   const { Svg, Text, Box, Select, Button } = el
   // Gemini's models as Antigravity offers them, and the efforts the chosen one comes in.
   const gemModels = gem?.models ?? []
-  const gemModel = p.geminiModel || GEMINI_DEFAULT.model
+  const gemModel = geminiModelOf(p)
   const gemEfforts = gemModels.find(m => m.id === gemModel)?.efforts?.length ? (gemModels.find(m => m.id === gemModel)?.efforts as string[]) : ['low', 'medium', 'high']
   // The models Codex offers, as it says (else the mod's own list), and what the chosen one supports.
   const offered = inf?.models?.length ? inf.models : null
@@ -11511,7 +11637,7 @@ function Board(
   const working = liveHere && liveThere ? `Working on ${plural(liveHere, 'thing')} · ${liveThere} in other chats` : liveHere ? `Working on ${plural(liveHere, 'thing')}` : `Working in ${plural(liveThere, 'other chat')}`
   const asking = list.find(c => ours(c) && askWaiting(c))
   const threadsAll = scope ?? [...new Set(list.map(c => c.thread))]
-  const needYou = threadsAll.filter(t => moveOf(list, t).who === 'you')
+  const needYou = threadsAll.filter(t => workMove(list, t).who === 'you')
   const needTalk = needYou.some(t => threadOf(list, t)[0]?.kind !== 'task')
   const pictures = surface !== 'terminal' && Svg
   const open = p.compact === false
@@ -11587,7 +11713,7 @@ function Board(
     .flatMap(g => g.buckets)
     .filter(b => typeof b.left === 'number')
     .map(b => ({
-      name: b.id.includes('argon') ? 'Argon weekly' : b.window === '5h' ? '5 hours' : b.window === 'weekly' ? 'Weekly' : b.window,
+      name: bucketName(b, true),
       percent: Math.max(0, Math.min(100, (1 - (b.left as number)) * 100)),
       resets: b.resetsAt ? (b.resetsAt > nowSeconds ? `resets in ${span(b.resetsAt - nowSeconds)}` : 'reset since') : undefined,
     }))
@@ -11837,7 +11963,7 @@ function Board(
   // One truth for every surface: the most pressing move first (the person's OK, Codex's question, Codex at work,
   // a picture being painted, what waits on the person, then Claude's turn), else at rest.
   const painting = pics.filter(it => ACTIVE.has(it.status))
-  const claudeTurn = needYou.length ? undefined : threadsAll.find(t => moveOf(list, t).who === 'claude')
+  const claudeTurn = needYou.length ? undefined : threadsAll.find(t => workMove(list, t).who === 'claude')
   const claudeHead = claudeTurn ? threadOf(list, claudeTurn)[0] : undefined
   const heroActor = permitting ? 'you' : asking ? 'claude' : leadRow ? 'codex' : painting.length ? 'codex' : needYou.length ? 'you' : claudeTurn ? 'claude' : 'idle'
   // Work, not runs: a pair's or a council of three's two halves are one piece of work.
@@ -11865,7 +11991,7 @@ function Board(
           : needYou.length
             ? `${plural(needYou.length, 'thing')} need${needYou.length === 1 ? 's' : ''} you`
             : claudeTurn
-              ? `Claude's turn: ${moveOf(list, claudeTurn).words}`
+              ? `Claude's turn: ${workMove(list, claudeTurn).words}`
               : dozing
                 ? 'All quiet'
                 : 'Ready when you are'
@@ -12026,12 +12152,20 @@ function WhoRows($: Engine, el: Elements, row: (label: string, value: unknown) =
   const choose = geminiPickable(p, gem) && !BOUND.has(choice)
   const pairable = PAIRABLE.has(choice)
   const save = (fn: (x: Prefs) => Prefs) => void update($, prefs, fn).then(() => persistPrefs($))
-  if (!Select) return row('Model', `${codexName(p.model)} · ${p.effort} reasoning`)
+  if (!Select) {
+    return row(
+      'Model',
+      (who === 'both' ? (['codex', 'gemini'] as const) : [who])
+        .map(x => picksFor(p, x))
+        .map(x => `${codexName(x.model)} · ${x.effort} reasoning`)
+        .join(', and '),
+    )
+  }
   const codexModels = inf?.models?.length ? inf.models.map(m => ({ id: m.id, name: m.name, efforts: m.efforts })) : MODELS.map(id => ({ id, name: codexName(id), efforts: EFFORTS }))
   const gemModels = gem?.models ?? []
   const pick = (partner: Partner) => {
     const models = partner === 'gemini' ? gemModels : codexModels
-    const model = partner === 'gemini' ? p.geminiModel || GEMINI_DEFAULT.model : p.model
+    const model = partner === 'gemini' ? geminiModelOf(p) : p.model
     const effort = partner === 'gemini' ? p.geminiEffort || GEMINI_DEFAULT.effort : p.effort
     const efforts = models.find(m => m.id === model)?.efforts?.length ? (models.find(m => m.id === model)?.efforts as string[]) : partner === 'gemini' ? ['low', 'medium', 'high'] : EFFORTS
     return (
@@ -12303,7 +12437,7 @@ function ThreadRows($: Engine, el: Elements, surface: string, list: Consult[], t
     // A task's current version is its latest round.
     const current = head.kind === 'task' ? (latestTask(list, t) ?? head) : last
     const work = current.task
-    const move = moveOf(list, t)
+    const move = workMove(list, t)
     const elsewhere = head.chat && head.chat !== thisChat() ? chatBook[head.chat] : undefined
     const family = familyOf(head)
     const council = councilState(list, t)
@@ -12422,7 +12556,7 @@ function needsOf(list: Consult[], t: string) {
         (head.kind === 'joint' && head.status === 'done' && !head.mine)),
     failed: last.status === 'failed' || twin.slice(-1)[0]?.status === 'failed' || rounds.some(c => c.stalled) || twin.some(c => c.stalled),
     findings: groupFindings(list, t).some(x => x.f.state === 'open'),
-    you: moveOf(list, t).who === 'you',
+    you: workMove(list, t).who === 'you',
   }
 }
 
@@ -12547,6 +12681,11 @@ function EmptyHere($: Engine, el: Elements, o: { noun: string; all: number; mixe
   )
 }
 
+/** The round that stands for a piece of work at work: the half that asks the person, else the first that runs. */
+const liveRound = (list: Consult[], thread: string) => permitRound(list, thread) ?? groupThreads(list, thread).flatMap(t => threadOf(list, t)).find(c => WAITING.has(c.status))
+/** Stops every half that runs of a piece of work. */
+const stopWork = ($: Engine, list: Consult[], thread: string) => Promise.all(groupThreads(list, thread).flatMap(t => threadOf(list, t).filter(c => WAITING.has(c.status))).map(c => stopConsult($, c.id)))
+
 /**
  * Running jobs in the pane, at its own width: the companion at work, what it
  * is doing, its plan; Open, Tell and Stop under each.
@@ -12556,14 +12695,14 @@ function LiveCards($: Engine, el: Elements, list: Consult[], threads: string[], 
   // No pictures (a terminal): a line each, with the same ways in and out.
   if (!el.Svg) {
     return threads.map(t => {
-      const c = threadOf(list, t).find(x => WAITING.has(x.status))
+      const c = liveRound(list, t)
       if (!c) return null
       const row = bandRow(list, c, at)
       return (
         <Box key={`live-${t}`} flexDirection="row" gap={1} alignItems="center">
           <Box flexShrink={1} flexGrow={1}>
             <Text wrap="truncate-end">
-              {cut(row.title, 40)} — {row.doing}
+              {cut(row.title, 40)} — {row.thought ? row.doing : voice(c, row.doing)}
             </Text>
           </Box>
           <Text dimColor>{row.time}</Text>
@@ -12577,24 +12716,31 @@ function LiveCards($: Engine, el: Elements, list: Consult[], threads: string[], 
               onPress={() => void setView($, { thread: t, showActivity: '', showBrief: '', ...(permitWaiting(c) ? {} : { tell: c.id }) })}
             />
           )}
-          <Button key={`live-stop-${t}`} plain dimColor label="Stop" onPress={() => void stopConsult($, c.id)} />
+          <Button key={`live-stop-${t}`} plain dimColor label="Stop" onPress={() => void stopWork($, list, t)} />
         </Box>
       )
     })
   }
   const W = Math.max(280, Math.floor((columns ?? 46) * 9.5) - 6)
   return threads.map(t => {
-    const c = threadOf(list, t).find(x => WAITING.has(x.status))
+    const c = liveRound(list, t)
     if (!c) return null
     const row = bandRow(list, c, at)
-    const alt = `Codex: ${row.tag}, ${row.title}. ${row.doing}${row.steer ? ` ${row.steer.from === 'claude' ? 'Claude' : 'You'} told Codex: ${row.steer.text}.` : ''}`
+    // A pair at work is drawn as one: the three of them, and where each partner stands.
+    const pairNow = permitWaiting(c) ? undefined : pairOf(list, c)
+    const trio = pairNow ? pairStage(list, pairNow[0], pairNow[1], at) : undefined
+    const alt = trio ? `Claude, Codex and Gemini: ${trio.tag}, ${trio.title}. ${trio.headline}` : voice(c, `Codex: ${row.tag}, ${row.title}. ${row.doing}${row.steer ? ` ${row.steer.from === 'claude' ? 'Claude' : 'You'} told Codex: ${row.steer.text}.` : ''}`)
     const scene = `live:${c.id}|${alt}`
     const seconds = runSeconds(c, at)
+    const since = sceneOffset(scene)
+    const drawn = trio
+      ? trioRowSvg({ ...trio, controls: 0, clock: trio.clock === undefined ? undefined : trio.clock - since }, W)
+      : tint(duetRowSvg({ ...row, controls: 0, clock: seconds === undefined ? undefined : seconds - since, steer: steerAt(row.steer, since) }, W), c)
     // Another chat's run: which chat, and a way there.
     const there = ours(c) ? undefined : chatBook[c.chat as string]
     return (
       <Box key={`live-${t}`} flexDirection="column" gap={1}>
-        {scenePicture(el, duetRowSvg({ ...row, controls: 0, clock: seconds === undefined ? undefined : seconds - sceneOffset(scene), steer: steerAt(row.steer, sceneOffset(scene)) }, W), scene, alt, W)}
+        {scenePicture(el, drawn, scene, alt, W)}
         <Box flexDirection="row" gap={2} alignItems="center" paddingLeft={1}>
           <Button key={`live-open-${t}`} plain label="Open ›" onPress={() => void setView($, { thread: t, showActivity: '', showBrief: '' })} />
           {ours(c) && permitWaiting(c) ? (
@@ -12602,7 +12748,7 @@ function LiveCards($: Engine, el: Elements, list: Consult[], threads: string[], 
           ) : (
             ours(c) && <Button key={`live-tell-${t}`} plain dimColor label={askWaiting(c) ? '✉ Answer' : '✉ Tell'} onPress={() => void setView($, { thread: t, showActivity: '', showBrief: '', tell: c.id })} />
           )}
-          <Button key={`live-stop-${t}`} plain dimColor label="■ Stop" onPress={() => void stopConsult($, c.id)} />
+          <Button key={`live-stop-${t}`} plain dimColor label="■ Stop" onPress={() => void stopWork($, list, t)} />
           {there && <Text dimColor>in {chatName(there, c.chat)}</Text>}
           {there?.link && <Button key={`live-chat-${t}`} plain dimColor label="Go there ›" onPress={() => openChat($, there)} />}
         </Box>
@@ -12622,12 +12768,13 @@ function dayOf(ms: number) {
 
 /** A list: what runs, what needs the person, what is pinned, then the rest by day; and the way back after a delete. */
 function ThreadList($: Engine, el: Elements, surface: string, list: Consult[], threads: string[], v: View, columns: number | undefined, at: number) {
-  const runningRound = (t: string) => threadOf(list, t).find(c => WAITING.has(c.status))
+  // Either half's, of a pair or a council of three.
+  const runningRound = (t: string) => liveRound(list, t)
   const running = threads.filter(t => runningRound(t))
   const here = running.filter(t => ours(runningRound(t) as Consult))
   const elsewhere = running.filter(t => !here.includes(t))
   const rest = threads.filter(t => !running.includes(t))
-  const yours = rest.filter(t => moveOf(list, t).who === 'you')
+  const yours = rest.filter(t => workMove(list, t).who === 'you')
   const pinned = rest.filter(t => !yours.includes(t) && threadOf(list, t)[0]?.pinned)
   const others = rest.filter(t => !yours.includes(t) && !pinned.includes(t)).sort((a, b) => lastMoved(list, b) - lastMoved(list, a))
   const days = ['Today', 'Yesterday', 'Earlier'].map(day => ({ day, threads: others.filter(t => dayOf(lastMoved(list, t)) === day) }))
@@ -12959,6 +13106,8 @@ const TALK_STARTS: { label: string; choices: StartChoice[] }[] = [
 ]
 
 type Pending = {
+  /** What was typed, given back after a start that failed. */
+  typed?: string
   choice: StartChoice
   what?: string
   /** Lines to list under what it covers (the findings a fix takes on, what a reply says), and what to call them. */
@@ -13050,6 +13199,9 @@ async function chooseStart($: Engine, choice: StartChoice) {
   await setView($, { start: JSON.stringify(pending), draft: '' })
 }
 
+/** The starts that run a partner straight from the pane (the others go through Claude, or carry something on). */
+const DIRECT = new Set<StartChoice>(['changes', 'session', 'branch', 'plan', 'brief', 'question', 'task', 'pair', 'visual'])
+
 async function confirmStart($: Engine, pending: Pending, typed: string) {
   const text = typed.trim()
   const spec = STARTS[pending.choice]
@@ -13063,6 +13215,17 @@ async function confirmStart($: Engine, pending: Pending, typed: string) {
   }
   await setView($, { start: '', draft: '' })
   const p = await read($, prefs)
+  // A start of its own needs its partners there. When one is not, the form comes back as it was: what was typed is not lost.
+  if (DIRECT.has(pending.choice)) {
+    const who = partnersFor(p)
+    try {
+      for (const partner of pending.choice === 'pair' ? who.slice(0, 1) : who) await readyFor($, partner)
+    } catch (err) {
+      $.ui.toast(message(err))
+      await setView($, { start: JSON.stringify({ ...pending, typed }), draft: typed })
+      return
+    }
+  }
   if (pending.choice === 'changes' || pending.choice === 'session' || pending.choice === 'branch') await userStart($, 'review', '', { scope: pending.scope })
   else if (pending.choice === 'plan') await userPlanReview($, '')
   else if (pending.choice === 'brief') await userPlanReview($, text)
@@ -13354,6 +13517,8 @@ function StartPanel($: Engine, el: Elements, list: Consult[], pending: Pending, 
             placeholder={pending.choice === 'council' && pending.scope === 'page' ? COUNCIL_PAGE_INPUT : spec.input}
             submitLabel={spec.button.toLowerCase()}
             autoFocus
+            // Only what a start that failed gives back: the draft itself here would fight with the typing.
+            {...(pending.typed ? { value: pending.typed } : {})}
             onInput={(value: string) => void setView($, { draft: value })}
             onSubmit={(value: string) => void confirmStart($, pending, value)}
           />
@@ -13650,7 +13815,9 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
       const rs = threadOf(list, c.thread)
       const last = rs[rs.length - 1] as Consult
       const openHere = threadFindings(list, c.thread).filter(f => f.state === 'open').length
-      const state = rs.some(r => WAITING.has(r.status))
+      const state = rs.some(r => permitWaiting(r))
+        ? 'needs your OK'
+        : rs.some(r => WAITING.has(r.status))
         ? 'working'
         : last.status === 'failed'
           ? 'failed'
@@ -13682,6 +13849,7 @@ function ConversationDetail($: Engine, el: Elements, surface: string, columns: n
           {t.title}
         </Text>
         {PairView(el, surface, t, columns, `pair-pane:${pairHere[0].thread}`)}
+        {PermitOf($, el, list, pairHere[0].thread, 'pair-pane', open.thread)}
         <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
           {tab(0)}
           {tab(1)}
@@ -13951,7 +14119,9 @@ async function PicturesTab($: Engine, el: Elements, surface: string, columns: nu
   const shown = v.viewing ? pics.find(x => x.id === v.viewing && x.status === 'done') : undefined
   const detail = v.image ? pics.find(x => x.id === v.image) : undefined
   if (shown) {
-    const done = pics.filter(x => x.status === 'done')
+    // Those of this chat when the grid shows only those; a picture of another chat, opened from there, steps through all.
+    const only = thisChat() && v.scope !== 'all' && shown.chat === thisChat()
+    const done = pics.filter(x => x.status === 'done' && (!only || x.chat === thisChat()))
     const index = done.findIndex(x => x.id === shown.id)
     const prev = done[index - 1]
     const following = done[index + 1]
@@ -14571,10 +14741,10 @@ export const say =
 
 /** What the tools that start work say about the two partners. */
 const PARTNERS_WORDS =
-  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app: installed and signed in once, no window needed). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
+  'Two partners can do the work: Codex (OpenAI) and Gemini (Google, through the Antigravity app: installed and signed in once, no window needed). partner picks one: "codex", "gemini", or "both": a review, plan, question, bug hunt or visual review goes to each, side by side, as a conversation of its own; a joint review becomes three looks (yours and theirs), your findings handed in once for both; a task is built by each in its own worktree, and you keep the better version; a council seats all three. Gemini reads the project, and outside it only the files and folders your request or context names by path (name a folder to open all of it): anything else waits for the user\'s OK. Pick by the user\'s words ("ask Gemini", "Antigravity", "GPT", "Codex", "both of them", "GPT and Gemini"); without a word for it, leave partner out and the user\'s default applies. Below, Codex means whichever partner does the round.'
 const PARTNER_PARAM = "Who does it: codex, gemini, or both side by side (not for build loops or jobs). Default: the user's default partner."
 const MODEL_PARAM =
-  "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-neon, gemini-4-hydrogen, gemini-4-argon, gemini-3.8-flash); a model of the other partner is ignored. Default: the user's pick for that partner."
+  "The partner's model: a Codex model (gpt-…) or a Gemini model (gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, orchestrator-neon); a model of the other partner is ignored, and Gemini runs on its default when Antigravity does not offer the one named. Default: the user's pick for that partner."
 
 /** Who a tool call wants: the partner it names, else the one its model belongs to, else the person's default. */
 function wantedPartner(asked: unknown, model: unknown, p: Prefs): Partner | 'both' {
@@ -14744,6 +14914,7 @@ export const register: Register = (on, options) => {
       }
     }
     geminiOn = Boolean(known?.running && known.signedIn && !known.error)
+    geminiModels = (known?.models ?? []).map(m => m.id)
     void probeGemini($, true).catch(() => undefined)
 
     const p = await read($, prefs)
@@ -14780,7 +14951,7 @@ export const register: Register = (on, options) => {
         `- Codex should make or change something: ${TASK}, not this tool.\n` +
         '- you build it and Codex reviews until it approves: build, then kind "review", scope "session", loop: true; recheck after your fixes until it approves.\n' +
         `- work on it together, split it between you: start a job with new_job, then hand Codex parts with ${TASK} and have it review yours, each with job.\n\n` +
-        "In a conversation Codex can't change the user's files (its shell is read-only there), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
+        "In a conversation Codex can't change the user's files (they are read-only to it), but it reads the repository, follows its AGENTS.md and keeps its own tools, such as a browser if its setup has one. " +
         `A conversation is two-way while it runs: Codex can ask you something (and wait) or tell you something (and carry on), and you reach it with ${TELL}; to ask how it is going without steering it, ${PEEK}. For something you and Codex do side by side over a while, start one conversation whose request says what to do and what to report at the end, and keep talking through ${TELL} instead of starting a run for each exchange.\n\n` +
         `The user picks each partner's model and effort, and the default partner, in the Claudex pane; leave model, effort and partner out and their current picks apply (a default of both sends reviews, questions, plans and joint reviews to both; a task or council takes both only when you name partner "both"; a loop or job takes Codex). A run takes minutes and uses the user's quota with that partner; the user watches it live in the chat. The call returns at once and Codex's answer arrives as a message; wait: true blocks until it answers (and Codex can't reach you mid-run then). ` +
         'Continue a conversation with reply_to (Codex keeps its context): your disputes after triage, a follow-up, or recheck: true after you fixed findings. Treat its findings as a colleague\'s: verify before you act. ' +
@@ -15937,9 +16108,9 @@ export const register: Register = (on, options) => {
     if (!live.length) {
       const last = want ? threadOf(list, want).slice(-1)[0] : undefined
       if (want && !last) return { result: `There is no conversation or task ${want}.` }
-      if (last && WAITING.has(last.status)) return { result: `Codex is working on ${want} in another chat; a note goes from there.` }
+      if (last && WAITING.has(last.status)) return { result: say(last)`Codex is working on ${want} in another chat; a note goes from there.` }
       if (!last) return { result: 'Codex is not running anything in this chat.' }
-      return { result: `Codex is not working on ${want} now. To go on with it: ${last.kind === 'task' ? `${APPLY} (task "${want}", action "revise", notes)` : `${ASK} (reply_to "${want}")`}.` }
+      return { result: say(last)`Codex is not working on ${want} now. To go on with it: ${last.kind === 'task' ? `${APPLY} (task "${want}", action "revise", notes)` : `${ASK} (reply_to "${want}")`}.` }
     }
     if (!want && live.length > 1) return { result: `Codex is running ${live.map(c => `${c.thread} (${cut(c.title, 40)})`).join(', ')}: say which with id.` }
     const target = live[0] as Consult
@@ -15953,12 +16124,12 @@ export const register: Register = (on, options) => {
     }
     const sent = await tellCodex($, target.id, text, 'claude', a.question?.trim() || undefined, when)
     if (!sent.ok || sent.queued) return { result: sent.message }
-    if (sent.answered) return { result: `Codex has your answer on ${target.thread} and carries on with it; its result comes as usual.` }
+    if (sent.answered) return { result: say(target)`Codex has your answer on ${target.thread} and carries on with it; its result comes as usual.` }
     if (sent.note?.state === 'queued') return { result: `Noted for ${target.thread}: Codex gets it as soon as it starts.` }
     const fate = sent.note ? await steerSettled($, sent.note.id, 8000) : undefined
-    if (fate?.state === 'sent') return { result: `Codex has your note on ${target.thread} and takes it into account from its next step; its result comes as usual.` }
+    if (fate?.state === 'sent') return { result: say(target)`Codex has your note on ${target.thread} and takes it into account from its next step; its result comes as usual.` }
     if (fate?.state === 'failed') {
-      return { result: `The note did not reach Codex on ${target.thread} (${fate.error}). If its result still needs it, go on with ${target.kind === 'task' ? `${APPLY} action "revise"` : `${ASK} reply_to`} once it lands.` }
+      return { result: say(target)`The note did not reach Codex on ${target.thread} (${fate.error}). If its result still needs it, go on with ${target.kind === 'task' ? `${APPLY} action "revise"` : `${ASK} reply_to`} once it lands.` }
     }
     return { result: `The note is in Codex's inbox on ${target.thread}; it gets it at its next step.` }
   })
@@ -15974,15 +16145,15 @@ export const register: Register = (on, options) => {
     if (!live.length) {
       const last = want ? threadOf(list, want).slice(-1)[0] : undefined
       if (want && !last) return { result: `There is no conversation or task ${want}.` }
-      if (last && WAITING.has(last.status)) return { result: `Codex is working on ${want} in another chat; ask from there.` }
+      if (last && WAITING.has(last.status)) return { result: say(last)`Codex is working on ${want} in another chat; ask from there.` }
       if (!last) return { result: 'Codex is not running anything in this chat.' }
-      return { result: `Codex is not working on ${want} now: its result has what it found. To ask about it: ${last.kind === 'task' ? `${APPLY} (task "${want}", action "revise", notes)` : `${ASK} (reply_to "${want}")`}.` }
+      return { result: say(last)`Codex is not working on ${want} now: its result has what it found. To ask about it: ${last.kind === 'task' ? `${APPLY} (task "${want}", action "revise", notes)` : `${ASK} (reply_to "${want}")`}.` }
     }
     if (!want && live.length > 1) return { result: `Codex is running ${live.map(c => `${c.thread} (${cut(c.title, 40)})`).join(', ')}: say which with id.` }
     const target = live[0] as Consult
     const asked = await askAside($, target.id, question, 'claude', a.tool_use_id)
     if (!asked.ok) return { result: asked.message }
-    return { result: `Codex on ${target.thread}, from its work so far (its run carries on, and its result comes as usual):\n\n${asked.message}` }
+    return { result: say(target)`Codex on ${target.thread}, from its work so far (its run carries on, and its result comes as usual).${standingOf((await find($, target.id)) ?? target)}\n\n${asked.message}` }
   })
 
   on('tool.call', { tool: IMAGE }, async ($, e) => {

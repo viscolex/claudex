@@ -1085,6 +1085,8 @@ export type BandRow = {
   asking?: boolean
   /** One of Codex's tools waits on the person's permission (what it wants is `doing`). */
   permit?: boolean
+  /** An allow can open the whole folder of the file asked for. */
+  permitFolder?: boolean
   /** Questions Codex asked without waiting, still open; and what is queued for its next round. */
   tickets?: number
   nextUp?: number

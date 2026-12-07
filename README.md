@@ -7,8 +7,8 @@
 Reviews and second opinions, councils that score the work until it's ready, tasks in their own worktree, build loops, shared jobs and pictures:<br>
 Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, brought into Claude Code, live in the chat.
 
-[![version](https://img.shields.io/badge/version-3.0.5-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
-[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.171-8B93F8?style=flat-square)](#requirements)
+[![version](https://img.shields.io/badge/version-3.0.6-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
+[![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.174-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
 [![Gemini](https://img.shields.io/badge/Gemini-through_Antigravity-38B6F5?style=flat-square)](#gemini-too)
@@ -310,6 +310,11 @@ both side by side, tasks and councils take both when you name both, and a loop t
 pane's New panel and Usage & settings offer **Who** (Codex, Gemini or both) and each one's model
 and effort, and remember them. Gemini needs the Antigravity app installed and signed in once; it doesn't need to
 be open.
+
+Gemini reads the project it works in. To let it read something outside, name the file or folder in
+your request ("compare it with C:\work\styles"); for anything else it asks you first, right on the
+strip: **Allow once**, **Allow all of** that folder, or **Deny**. With no answer in three minutes it
+goes on without it.
 </details>
 
 <details>
@@ -398,8 +403,8 @@ Stop Codex.
 | Needs | Details |
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
-| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.171 |
-| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity's agent 2.34 |
+| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.174 |
+| **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity 2.38 |
 | **Node.js** | 20 or newer |
 | **git** | Any recent version |
 
@@ -499,14 +504,30 @@ Codex version gives one yet; then nothing is shown.
 <details>
 <summary><b>How does Gemini work with Claudex?</b></summary>
 
-Through the Antigravity app you already have: Claudex talks to Antigravity's own agent on your
-computer (the one its window drives), so Gemini runs on your Google plan with the models
-Antigravity offers you. When the window is open, Claudex uses its agent; when it's closed, Claudex
-starts the same agent by itself, without a window, and stops it again when Gemini is done. That
-uses the sign-in Antigravity saved, so sign in to the app once; if you never have, or Antigravity
-isn't installed, Claudex says so and starts nothing. Reviews run in Antigravity's research-only
-mode and sandbox, and tasks in a worktree of their own, so nothing reaches your files until Claude
-applies it, as with Codex. Gemini's conversations are kept by Antigravity, titled "Claudex: …".
+Through the Antigravity app you already have: for each run Claudex starts Antigravity's own agent
+on your computer (the one its window drives), without a window, and stops it again when Gemini is
+done. So Gemini runs on your Google plan, with the models Antigravity offers you. It uses the
+sign-in Antigravity saved, so sign in to the app once; if you never have, or Antigravity isn't
+installed, Claudex says so and starts nothing.
+
+**What it can touch.** A review can't change your files: Antigravity's own permission rules make
+the project read-only for that run. A task writes in a worktree of its own, so nothing reaches your
+files until Claude applies it, as with Codex. Outside the project Gemini reads only what your
+request names, and asks you for the rest; files that look like keys or passwords are never opened
+by being named.
+
+**When something goes wrong.** Gemini can ask Claude a question mid-run and goes on when it's
+answered. If its agent stops halfway, Claudex starts it again and Gemini carries on where it was.
+A command it leaves running, such as a dev server, ends with the run. If Antigravity no longer
+offers the model you picked, the run uses the default and says so; your pick stays saved. And if
+Claudex can't start the agent itself while the Antigravity app is open, the run uses the app's
+agent, with a warning: there a review is asked not to change your files, but can't be stopped from
+it.
+
+**Where it keeps things.** Each conversation has its own folder in `~/.claude/claudex/gemini`,
+apart from the Antigravity app's history. Once a day Claudex clears those unused for 30 days, and
+the oldest beyond 1 GB. A conversation cleared this way can still go on: Gemini starts afresh, told
+what was said before.
 
 A side question to a running Gemini round is answered by the same model from a snapshot of
 Gemini's work so far, because Antigravity can't copy a conversation mid-turn; Codex answers its
@@ -568,9 +589,10 @@ hooks/council.ts             the council's board: the paddles and the climb
 hooks/gemini-art.ts          Gem, Gemini's companion on the stage
 scripts/                     Node helpers: Codex app server, tasks, worktrees, images, smoke test
 scripts/antigravity*.mjs     Gemini: the bridge to Antigravity's agent, and its probe
+scripts/gemini-*.mjs         what Gemini may read, and the folder of each conversation
 schemas/                     JSON schemas for Codex's structured replies
 types/index.d.ts             the mod API types
-tests/                       tests, run with Claude Code's mod test runner
+tests/                       tests: claude plugin test . (the mod), node --test tests/gemini*.test.mjs (the Gemini bridge)
 docs/images/                 README images: the SVGs are drawn by hooks/duet.ts and council.ts, the PNGs are the pane
 ```
 

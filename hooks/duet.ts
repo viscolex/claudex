@@ -372,7 +372,8 @@ function stage(s: Stage, x0: number, x1: number, floor: number, id: string) {
   }
 
   // The person's place: over Claude, a call for them.
-  if (s.waiting === 'permit') {
+  // (On a narrow strip the answers take the whole floor: the lock would only peek out from behind them.)
+  if (s.waiting === 'permit' && rx - lx >= 440) {
     const gate = lx + 78
     out += `<g transform="translate(${gate} ${floor})"><g><animateTransform attributeName="transform" type="translate" values="0 0;0 -3;0 0" dur="1.8s" repeatCount="indefinite"/><rect x="-13" y="-30" width="26" height="22" rx="6" fill="${D.you}" fill-opacity=".18" stroke="${D.you}" stroke-width="1.5"/><path d="M-5.5 -30v-5a5.5 5.5 0 0 1 11 0v5" fill="none" stroke="${D.you}" stroke-width="1.8"/><circle cy="-19" r="2.4" fill="${D.you}"/></g><ellipse cy="1" rx="16" ry="2.2" fill="${D.you}" opacity=".35"/></g>`
     out += `<path d="M${gate + 22} ${floor - 4}H${rx - 34}" stroke="${D.you}" stroke-opacity=".5" stroke-dasharray="2 5"/>`
@@ -558,7 +559,7 @@ export function duetHeroSvg(r: DuetHero, width_: number) {
     ...(r.nextUp ? [[`⏭ ${r.nextUp} queued for the next round`, D.violet] as [string, string]] : []),
   ]
   if (r.asking) items = [[`Waiting for Claude's answer${r.askedAgo ? ` · asked ${r.askedAgo}` : ''}`, D.claude], 'Codex carries on once it has it']
-  else if (r.permit) items = [['Codex waits for you', D.you], 'Allow it once, always for this site, or deny']
+  else if (r.permit) items = [['Codex waits for you', D.you], r.permitFolder ? 'Allow the file, its whole folder, or deny' : 'Allow it once, always for this site, or deny']
   else if (r.steer) {
     const who = r.steer.from === 'codex' ? 'Codex told Claude' : `${r.steer.from === 'claude' ? 'Claude' : 'You'} told Codex`
     items = [[`✉ ${who}: ${fit(r.steer.text, 70)}`, r.steer.from === 'codex' ? D.codex : r.steer.from === 'claude' ? D.claude : D.you]]
@@ -610,10 +611,12 @@ ${line3}
 // The band: several jobs, one row each
 
 export const DUET_ROW_HEIGHT = 62
+/** A row that asks the person, taller: its answers sit under the request, not over it. */
+export const DUET_ASK_ROW_HEIGHT = 100
 
 export function duetRowSvg(r: BandRow & { controls?: number }, width_: number) {
   const W = Math.round(Math.max(r.controls === 0 ? 260 : 480, width_))
-  const H = DUET_ROW_HEIGHT
+  const H = r.permit && r.controls !== 0 ? DUET_ASK_ROW_HEIGHT : DUET_ROW_HEIGHT
   const controls = r.controls ?? BAND_CONTROLS
   const DW = W - controls
   const actor: Actor = r.permit ? 'you' : r.asking || r.turn === 'claude' ? 'claude' : r.turn === 'both' ? 'both' : 'codex'

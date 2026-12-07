@@ -166,7 +166,8 @@ export type CodexAsk = {
 
 /**
  * A permission one of Codex's own tools asked the person for mid-run (its
- * browser wanting to open a site, say). Only the person answers it, on the
+ * browser wanting to open a site, say), or Gemini did (a file outside the
+ * project). Only the person answers it, on the
  * card, the band or the pane; unanswered, it is declined after a while.
  * `refused`: the bridge turned it down by itself (a device check only the
  * Codex app can do, or writing outside what the run may write). `closed`: the
@@ -185,6 +186,8 @@ export type CodexPermit = {
   options?: string[]
   /** How long an allow may be kept: for this conversation, or from now on. */
   persist?: ('session' | 'always')[]
+  /** The folder an allow for this conversation opens, when it opens more than the file asked for. */
+  folder?: string
   at: number
   state: 'waiting' | 'sending' | 'allowed' | 'denied' | 'timeout' | 'refused' | 'closed'
   /** Why the bridge turned it down by itself. */
@@ -272,6 +275,8 @@ export type CodexConsult = {
   finishedAt?: number
   steps: CodexStep[]
   files: string[]
+  /** Files the asker pointed to outside the project: Gemini may read them. */
+  lookAt?: string[]
   note?: string
   /** Codex's own plan for the turn, as it keeps it: each step done, under way (`now`) or still to come. */
   plan_items?: { text: string; done: boolean; now?: boolean }[]

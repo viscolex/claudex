@@ -34,23 +34,23 @@ async function call(hub, method, body = {}) {
 /** Where the app is installed, if it is. */
 function installed() {
   const where = windows
-    ? join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'Antigravity.exe')
+    ? join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Programs', 'antigravity', 'Antigravity.exe')
     : [join(home, 'Applications', 'Antigravity.app'), '/Applications/Antigravity.app'].find(p => existsSync(p)) ?? '/Applications/Antigravity.app'
   return existsSync(where)
 }
 
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
-
 async function main() {
   // The discovery file and the helpers that read models live with the bridge.
   process.env.CLAUDEX_IMPORT = '1'
-  const { agentFor, modelsOf } = await import('./antigravity.mjs')
+  const { agentFor, EFFORT_ORDER, modelsOf } = await import('./antigravity.mjs')
   const found = await agentFor()
   const hub = found.hub
   if (!hub) return print({ ok: true, running: false, installed: found.why !== 'missing' && installed(), signIn: found.why === 'signIn' })
   const done = code => {
     hub.stop?.()
-    setTimeout(() => process.exit(code), 200)
+    const after = ms => new Promise(then => setTimeout(then, ms))
+    // Our own agent leaves first (one that lingers is ended by what stop() set going); the printed line has 200 ms to get out.
+    void Promise.all([after(200), hub.own && Promise.race([hub.gone, after(4000)])]).then(() => process.exit(code))
   }
   let auth
   try {
@@ -67,7 +67,7 @@ async function main() {
     out.plan = status?.userStatus?.planStatus?.planInfo?.planName ?? null
   } catch {}
   try {
-    // Google's own models, one row each with the efforts it comes in; the default first.
+    // Google's own models, one row each with the efforts it comes in, and the default marked.
     const data = await call(hub, 'GetCascadeModelConfigData')
     const all = modelsOf(data).filter(m => /^(gemini|orchestrator)/i.test(m.name))
     const byId = new Map()
@@ -80,7 +80,7 @@ async function main() {
     const defaultId = all.find(m => m.model === preferred)?.id
     out.models = [...byId.values()].map(r => ({
       ...r,
-      efforts: r.efforts.sort((a, b) => EFFORTS.indexOf(a) - EFFORTS.indexOf(b)),
+      efforts: r.efforts.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)),
       defaultEffort: r.efforts.includes('medium') ? 'medium' : r.efforts[0],
       isDefault: r.id === defaultId,
     }))
