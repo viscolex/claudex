@@ -7,15 +7,7 @@
 //
 //   node codex-probe.mjs <path to codex.exe> [--no-models]
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-
-const VERSION = (() => {
-  try {
-    return String(JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version)
-  } catch {
-    return '0'
-  }
-})()
+import { VERSION } from './lib.mjs'
 
 const [codex, ...rest] = process.argv.slice(2)
 const withModels = !rest.includes('--no-models')

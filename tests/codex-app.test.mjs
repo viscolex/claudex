@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cliIn, macCodexApps, windows } from '../scripts/lib.mjs'
+import { cliIn, macCodexApps, windows, withFolder } from '../scripts/lib.mjs'
 
 /** An app's resources folder holding these files, each given as its path's parts. */
 function resources(...files) {
@@ -48,11 +48,18 @@ test('an app with no Codex CLI inside (the older ChatGPT chat app has the same n
   }
 })
 
-test('on a Mac both names are tried, in /Applications then the home folder, Codex.app first', { skip: windows }, () => {
+test('on a Mac both names are tried, in /Applications then the home folder, the app of today (ChatGPT.app) first', { skip: windows }, () => {
   assert.deepEqual(macCodexApps('/Users/tester'), [
-    '/Applications/Codex.app/Contents/Resources',
-    '/Users/tester/Applications/Codex.app/Contents/Resources',
     '/Applications/ChatGPT.app/Contents/Resources',
     '/Users/tester/Applications/ChatGPT.app/Contents/Resources',
+    '/Applications/Codex.app/Contents/Resources',
+    '/Users/tester/Applications/Codex.app/Contents/Resources',
   ])
+})
+
+test('what the helpers start finds Node: its folder is on their PATH, last and once', () => {
+  const nvm = '/Users/tester/.nvm/versions/node/v22.1.0/bin'
+  assert.equal(withFolder('/usr/bin:/bin', nvm, ':'), `/usr/bin:/bin:${nvm}`)
+  assert.equal(withFolder(`${nvm}:/usr/bin`, nvm, ':'), `${nvm}:/usr/bin`)
+  assert.equal(withFolder(undefined, nvm, ':'), nvm)
 })

@@ -21,9 +21,9 @@ by step), and the Claudex pane (`/claudex`). It works on macOS and Windows.
 ## What you need
 
 - **Claude Code**, the desktop app or the terminal.
-- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI). The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 3.0 is checked with Codex 0.164 to 0.174, and with Antigravity 2.38.
+- **Codex, signed in with your ChatGPT account.** The Codex desktop app is best (Claudex uses its CLI); on a Mac it is now called ChatGPT. The Codex CLI alone also works (`npm i -g @openai/codex`, then `codex login`). Claudex 3.0 is checked with Codex 0.164 to 0.174, and with Antigravity 2.38.
 - **For Gemini (optional): the Antigravity app**, signed in once with your Google account. It doesn't need to be open: Claudex starts Antigravity's agent itself.
-- **Node.js 20 or newer** (`brew install node` on a Mac).
+- **Node.js 20 or newer** (`brew install node` on a Mac; one from nvm, fnm, asdf or mise is found too).
 - **git.**
 
 ## Install (new)
@@ -86,7 +86,7 @@ It checks, against your real Codex, that it starts, that you are signed in, your
 ## If something's off
 
 - **"Node.js is needed"**: install Node. On a Mac the desktop app does not see your shell's PATH, so Claudex asks your shell (zsh, then bash) where `node` is, then looks in Homebrew's folders; if yours is somewhere a new terminal does not find it, link it into `/usr/local/bin`.
-- **"The Codex app was not found"**: install the Codex app, or the CLI on PATH, and sign in.
+- **"The Codex app was not found"**: install the Codex app, or the CLI on PATH, and sign in. On a Mac the app is `ChatGPT.app` (it was `Codex.app`, which is found too); the older ChatGPT chat app has no Codex in it.
 - **"Codex could not be reached (start): …"**: the Codex binary would not start. On a Mac, open the Codex app once so macOS lets its CLI run; then run `node scripts/smoke.mjs` to see what fails.
 - **Two Codex lines above the prompt**: both the old mod and Claudex are loaded; point `CLAUDE_CODE_PLUGIN_DIRS` at `claudex` only.
 - **"Codex is ignoring 1 unrecognized configuration setting"**: a key in your own Codex config (`~/.codex/config.toml`, or the project's `.codex/config.toml`) that your Codex no longer reads. The warning names the file and the key; remove or rename that key. It doesn't stop the run.

@@ -86,9 +86,10 @@ function world(
     mac?: boolean
     /**
      * The Mac desktop app's short PATH: a bare `node` does not start. What each shell prints when asked
-     * where Node is, by its program and flag (one not named knows none); Node really is at `at`.
+     * where Node is, by its program and flag (one not named knows none); Node really is at `at`, and nothing
+     * else named node starts.
      */
-    shortPath?: { shells?: Record<string, string>; at: string }
+    shortPath?: { shells?: Record<string, string>; at?: string }
     files?: string[]
     /** Claude's composer turns away the first this many prompts (busy). */
     drops?: number
@@ -192,6 +193,7 @@ function world(
       }
       // Node by its own path starts, and is Node to everything below.
       if (cmd === opts.shortPath.at) cmd = 'node'
+      else if (/\/node$/.test(String(cmd))) throw new Error(`$.process.run(${cmd}) failed to start: ENOENT`)
     }
     // The mod's helpers, which run as Node scripts on every system.
     if (cmd === 'node') {
@@ -1180,26 +1182,25 @@ test('on a Mac: the shared files live in its home, helpers and Codex get slash p
 })
 
 /** A review asked for on a Mac whose desktop app has the short PATH: every command run, and every run started. */
-async function reviewOnShortPath($: any, on: any, shortPath: { shells?: Record<string, string>; at: string }, there: string[] = []) {
+async function reviewOnShortPath($: any, on: any, shortPath: { shells?: Record<string, string>; at?: string }) {
   const w = world(on, { mac: true, shortPath })
-  // The test kit hands the mod's file calls the spelling of the system it runs on: both are there.
-  for (const path of there) for (const spelt of [path, `C:${path.replace(/\//g, '\\')}`]) w.files.set(spelt, { text: '', mtimeMs: 1 })
   await $.session.start({ cwd: '/Users/david/repo', surface: 'desktop', isInteractive: true } as never)
   await w.clock.settle()
   w.gates.review?.open()
-  await $.tool.call({ tool: ASK, tool_use_id: 'tu-short', request: 'Review the share flow.', wait: true } as never)
+  const answer = JSON.stringify(await $.tool.call({ tool: ASK, tool_use_id: 'tu-short', request: 'Review the share flow.', wait: true } as never))
   const lookups = w.runs.filter(a => a[0] === 'node' || a[0] === '/bin/zsh' || a[0] === '/bin/bash')
   const helpers = w.runs.filter(a => /[\\/]scripts[\\/][\w-]+\.mjs$/.test(String(a[1])))
-  return { lookups, helpers, spawns: w.spawns }
+  return { lookups, helpers, spawns: w.spawns, answer }
 }
+const WHERE_NODE = 'command -v node && node -p process.execPath'
 
 test('on a Mac, the desktop app’s short PATH: a login shell says where Node is, asked once, and helpers and Codex’s run start it by that path', { timeoutMs: 30_000 }, async ($, on) => {
-  // The interactive shell and /usr/local would each give another Node: the login shell's is the one taken.
-  const shells = { '/bin/zsh -lc': '/opt/homebrew/bin/node\n', '/bin/zsh -ilc': '/Users/david/.nvm/versions/node/v22.1.0/bin/node\n' }
-  const { lookups, helpers, spawns } = await reviewOnShortPath($, on, { shells, at: '/opt/homebrew/bin/node' }, ['/usr/local/bin/node'])
+  // Its first line is taken, the link Homebrew keeps, not the version's own folder, which goes with the next update.
+  const shells = { '/bin/zsh -lc': '/opt/homebrew/bin/node\n/opt/homebrew/Cellar/node/24.1.0/bin/node\n', '/bin/zsh -ilc': '/Users/david/.nvm/versions/node/v22.1.0/bin/node\n' }
+  const { lookups, helpers, spawns } = await reviewOnShortPath($, on, { shells, at: '/opt/homebrew/bin/node' })
   expect(lookups).toEqual([
     ['node', '--version'],
-    ['/bin/zsh', '-lc', 'command -v node'],
+    ['/bin/zsh', '-lc', WHERE_NODE],
   ])
   expect(helpers.length).toBeGreaterThan(0)
   expect(helpers.some(a => /\/scripts\/find-codex\.mjs$/.test(String(a[1])))).toBe(true)
@@ -1212,35 +1213,50 @@ test('on a Mac, the desktop app’s short PATH: a login shell says where Node is
 test('on a Mac, the short PATH: Node set up in .zshrc (nvm) is found by the interactive shell, past what its start-up files print', { timeoutMs: 30_000 }, async ($, on) => {
   const nvm = '/Users/david/.nvm/versions/node/v22.1.0/bin/node'
   // The login shell answers with a name, not a path: not believed.
-  const shells = { '/bin/zsh -lc': 'node\n', '/bin/zsh -ilc': `[oh-my-zsh] Would you like to update? [Y/n]\n${nvm}\n` }
-  const { lookups, helpers, spawns } = await reviewOnShortPath($, on, { shells, at: nvm }, ['/usr/local/bin/node'])
+  const shells = { '/bin/zsh -lc': 'node\n', '/bin/zsh -ilc': `[oh-my-zsh] Would you like to update? [Y/n]\n${nvm}\n${nvm}\n` }
+  const { lookups, helpers, spawns } = await reviewOnShortPath($, on, { shells, at: nvm })
   expect(lookups).toEqual([
     ['node', '--version'],
-    ['/bin/zsh', '-lc', 'command -v node'],
-    ['/bin/zsh', '-ilc', 'command -v node'],
+    ['/bin/zsh', '-lc', WHERE_NODE],
+    ['/bin/zsh', '-ilc', WHERE_NODE],
   ])
   expect(helpers.filter(a => a[0] !== nvm)).toEqual([])
   expect(spawns.map(a => a[0])).toEqual([nvm])
 })
 
+test('on a Mac, the short PATH: a node that only starts inside the shell (asdf’s script, nvm’s function) gives way to Node itself', { timeoutMs: 30_000 }, async ($, on) => {
+  const real = '/Users/david/.asdf/installs/nodejs/22.1.0/bin/node'
+  const { lookups, helpers, spawns } = await reviewOnShortPath($, on, { shells: { '/bin/zsh -ilc': `/Users/david/.asdf/shims/node\n${real}\n` }, at: real })
+  expect(lookups.map(a => a.slice(0, 2).join(' '))).toEqual(['node --version', '/bin/zsh -lc', '/bin/zsh -ilc'])
+  expect(helpers.length).toBeGreaterThan(0)
+  expect(helpers.filter(a => a[0] !== real)).toEqual([])
+  expect(spawns.map(a => a[0])).toEqual([real])
+})
+
+test('on a Mac with no Node anywhere: it says Node is missing, not the Codex app', { timeoutMs: 30_000 }, async ($, on) => {
+  const { spawns, answer } = await reviewOnShortPath($, on, {})
+  expect(spawns).toEqual([])
+  expect(answer).toMatch(/Node\.js is needed/)
+  expect(answer).not.toMatch(/Codex app was not found/)
+})
+
 test('on a Mac, the short PATH: when no shell knows where Node is, Homebrew’s folder is tried, then /usr/local', { timeoutMs: 30_000 }, async ($, on) => {
-  const brew = await reviewOnShortPath($, on, { at: '/opt/homebrew/bin/node' }, ['/usr/local/bin/node', '/opt/homebrew/bin/node'])
+  const brew = await reviewOnShortPath($, on, { at: '/opt/homebrew/bin/node' })
   expect(brew.lookups.map(a => a.slice(0, 2).join(' '))).toEqual(['node --version', '/bin/zsh -lc', '/bin/zsh -ilc', '/bin/bash -lc'])
   expect(brew.spawns.map(a => a[0])).toEqual(['/opt/homebrew/bin/node'])
 })
 
 test('on a Mac, the short PATH: with no shell and no Homebrew, Node linked into /usr/local is found', { timeoutMs: 30_000 }, async ($, on) => {
-  const local = await reviewOnShortPath($, on, { at: '/usr/local/bin/node' }, ['/usr/local/bin/node'])
+  const local = await reviewOnShortPath($, on, { at: '/usr/local/bin/node' })
   expect(local.helpers.filter(a => a[0] !== '/usr/local/bin/node')).toEqual([])
   expect(local.spawns.map(a => a[0])).toEqual(['/usr/local/bin/node'])
 })
 
-test('on Windows, and on a Mac whose PATH has Node: it is started by name and no shell is asked where it is', { timeoutMs: 30_000 }, async ($, on) => {
+test('on Windows Node is started by name, and nothing is looked up', { timeoutMs: 30_000 }, async ($, on) => {
   const w = world(on)
   await $.session.start({ cwd: 'C:\\repo', surface: 'desktop', isInteractive: true } as never)
   w.gates.review?.open()
   await $.tool.call({ tool: ASK, tool_use_id: 'tu-win', request: 'Review the cache change.', wait: true } as never)
-  // Windows: nothing is looked up at all.
   expect(w.runs.filter(a => a[1] === '--version' || String(a[0]).startsWith('/bin/'))).toEqual([])
   expect(w.spawns.map(a => a[0])).toEqual(['node'])
 })

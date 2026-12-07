@@ -8,15 +8,7 @@
 //   node codex-limits.mjs <path to codex.exe> -Reset <key>     uses one free rate-limit reset (only ever when the person
 //                                                              confirmed it); the key makes a retry of the same press safe
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-
-const VERSION = (() => {
-  try {
-    return String(JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version)
-  } catch {
-    return '0'
-  }
-})()
+import { VERSION } from './lib.mjs'
 
 const [codex, ...rest] = process.argv.slice(2)
 const flag = name => (rest.includes(name) ? String(rest[rest.indexOf(name) + 1] ?? '') : '')

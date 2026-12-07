@@ -6,12 +6,22 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const windows = process.platform === 'win32'
 export const mac = process.platform === 'darwin'
 export const home = process.env.USERPROFILE || process.env.HOME || homedir()
+
+/** A PATH with this folder in it: last, so nothing the person has is hidden by it. */
+export const withFolder = (path, folder, between = delimiter) => {
+  const all = String(path ?? '').split(between).filter(Boolean)
+  return (all.includes(folder) ? all : [...all, folder]).join(between)
+}
+
+// A Mac app's PATH has no Node in it, and what the helpers start may need one: a Codex CLI from npm is a Node script,
+// and Codex starts MCP servers with npx. They get the folder of the Node that runs this.
+if (!windows) process.env.PATH = withFolder(process.env.PATH, dirname(process.execPath))
 
 /** The mod's version, as its manifest gives it: what Claudex tells Codex it is. */
 export const VERSION = (() => {
@@ -252,11 +262,12 @@ export function cliIn(resources) {
 
 /**
  * The resources of the apps that may be the Codex app on a Mac, in the order they are tried. The app was
- * Codex.app; it is now ChatGPT.app (still com.openai.codex). The older ChatGPT chat app has the same name
- * and no Codex CLI inside, so a folder counts only when cliIn finds the CLI in it.
+ * Codex.app; it is now ChatGPT.app (still com.openai.codex), and a Mac that moved over may have both: today's
+ * first. The older ChatGPT chat app has the same name and no Codex CLI inside, so a folder counts only when
+ * cliIn finds the CLI in it.
  */
 export function macCodexApps(homeDir = home) {
-  return ['Codex.app', 'ChatGPT.app'].flatMap(app => ['/Applications', join(homeDir, 'Applications')].map(at => join(at, app, 'Contents', 'Resources')))
+  return ['ChatGPT.app', 'Codex.app'].flatMap(app => ['/Applications', join(homeDir, 'Applications')].map(at => join(at, app, 'Contents', 'Resources')))
 }
 
 /** The Codex app's own folder of resources (its CLI and its art), when it is installed. */
@@ -292,7 +303,8 @@ export function findCodex() {
   }
   const found = which('codex')
   if (found) return found
-  for (const p of ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(home, '.local', 'bin', 'codex')]) {
+  // Beside Node: where npm puts it under nvm and the like, which a login shell may not know.
+  for (const p of [join(dirname(process.execPath), 'codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(home, '.local', 'bin', 'codex')]) {
     if (existsSync(p)) return p
   }
   return undefined

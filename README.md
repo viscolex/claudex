@@ -7,7 +7,7 @@
 Reviews and second opinions, councils that score the work until it's ready, tasks in their own worktree, build loops, shared jobs and pictures:<br>
 Codex on your ChatGPT plan and Gemini on your Google plan, one or both at once, brought into Claude Code, live in the chat.
 
-[![version](https://img.shields.io/badge/version-3.0.6-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
+[![version](https://img.shields.io/badge/version-3.0.7-4c8eda?style=flat-square)](.claude-plugin/plugin.json)
 [![Codex](https://img.shields.io/badge/checked_with_Codex-0.164%E2%80%930.174-8B93F8?style=flat-square)](#requirements)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-mod-D97757?style=flat-square&logo=claude&logoColor=white)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-ChatGPT_plan-8B93F8?style=flat-square&logo=openai&logoColor=white)](https://openai.com/codex)
@@ -403,9 +403,9 @@ Stop Codex.
 | Needs | Details |
 |---|---|
 | **Claude Code** | The desktop app or the terminal |
-| **Codex** | Signed in with your ChatGPT account. The Codex desktop app works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.174 |
+| **Codex** | Signed in with your ChatGPT account. The Codex desktop app (on a Mac it is now called ChatGPT) works best, because Claudex uses its CLI. The CLI on its own also works: `npm i -g @openai/codex`, then `codex login`. Claudex 3.0 is checked with Codex 0.164 to 0.174 |
 | **Antigravity** (for Gemini) | Optional: Google's Antigravity app, signed in once with your Google account. It doesn't need to be open: Claudex starts its agent itself. Claudex 3.0 is checked with Antigravity 2.38 |
-| **Node.js** | 20 or newer |
+| **Node.js** | 20 or newer. On a Mac, however you installed it: Homebrew, the installer, nvm, fnm, asdf or mise |
 | **git** | Any recent version |
 
 Optional, per project: **Playwright** (`npm i -D playwright`) plus Chrome or Edge for visual
@@ -592,7 +592,7 @@ scripts/antigravity*.mjs     Gemini: the bridge to Antigravity's agent, and its 
 scripts/gemini-*.mjs         what Gemini may read, and the folder of each conversation
 schemas/                     JSON schemas for Codex's structured replies
 types/index.d.ts             the mod API types
-tests/                       tests: claude plugin test . (the mod), node --test tests/gemini*.test.mjs (the Gemini bridge)
+tests/                       tests: claude plugin test . (the mod), node --test tests/*.test.mjs (the Gemini bridge, finding Codex)
 docs/images/                 README images: the SVGs are drawn by hooks/duet.ts and council.ts, the PNGs are the pane
 ```
 
