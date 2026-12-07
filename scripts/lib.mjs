@@ -235,6 +235,30 @@ export function which(name) {
   return undefined
 }
 
+/**
+ * Where the Codex CLI sits inside the Codex app's resources: beside them (Windows, and the Mac app while it
+ * was Codex.app), or in the codex-cli folder the Mac app has kept it in since it became ChatGPT.app.
+ */
+const CLI_IN_APP = windows ? [['codex.exe']] : [['codex'], ['bin', 'codex'], ['codex-cli', 'bin', 'codex']]
+
+/** The Codex CLI inside an app's resources, when it is there. */
+export function cliIn(resources) {
+  for (const rel of CLI_IN_APP) {
+    const p = join(resources, ...rel)
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
+/**
+ * The resources of the apps that may be the Codex app on a Mac, in the order they are tried. The app was
+ * Codex.app; it is now ChatGPT.app (still com.openai.codex). The older ChatGPT chat app has the same name
+ * and no Codex CLI inside, so a folder counts only when cliIn finds the CLI in it.
+ */
+export function macCodexApps(homeDir = home) {
+  return ['Codex.app', 'ChatGPT.app'].flatMap(app => ['/Applications', join(homeDir, 'Applications')].map(at => join(at, app, 'Contents', 'Resources')))
+}
+
 /** The Codex app's own folder of resources (its CLI and its art), when it is installed. */
 export function codexApp() {
   if (windows) {
@@ -242,24 +266,15 @@ export function codexApp() {
     const resources = at ? join(at, 'app', 'resources') : ''
     return resources && existsSync(resources) ? resources : undefined
   }
-  if (mac) {
-    for (const app of ['/Applications/Codex.app', join(home, 'Applications', 'Codex.app')]) {
-      const resources = join(app, 'Contents', 'Resources')
-      if (existsSync(resources)) return resources
-    }
-  }
+  if (mac) return macCodexApps().find(resources => cliIn(resources))
   return undefined
 }
 
 /** The Codex CLI: the one inside the Codex app (it moves with every update), else one on PATH. */
 export function findCodex() {
   const app = codexApp()
-  if (app) {
-    for (const rel of windows ? [['codex.exe']] : [['codex'], ['bin', 'codex']]) {
-      const p = join(app, ...rel)
-      if (existsSync(p)) return p
-    }
-  }
+  const inApp = app && cliIn(app)
+  if (inApp) return inApp
   if (windows) {
     const found = which('codex.exe') ?? which('codex')
     // npm installs a script (codex, codex.cmd) that cannot be started without a shell; the package's own
